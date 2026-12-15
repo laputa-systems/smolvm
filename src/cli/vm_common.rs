@@ -122,6 +122,10 @@ pub fn ensure_running_and_connect(
         let record = db
             .get_vm(&label)?
             .ok_or_else(|| smolvm::Error::vm_not_found(&label))?;
+        AgentManager::validate_record_launch(
+            &record,
+            crate::agent::RecordLaunchAdmission::Unrestricted,
+        )?;
         if let Some(error) = paused_machine_error(&label, &record) {
             return Err(error);
         }
@@ -133,6 +137,56 @@ pub fn ensure_running_and_connect(
 
     let client = smolvm::agent::AgentClient::connect_with_retry(manager.vsock_socket())?;
     Ok((manager, client))
+}
+
+pub fn connect_required(name: &Option<String>, session: &str) -> smolvm::Result<(AgentManager, smolvm::agent::AgentClient)> {
+    let mut identity = [0; 16];
+    hex::decode_to_slice(session, &mut identity).map_err(|_| smolvm::Error::config("execution session", "expected 32 hex digits"))?;
+    let vm_name = vm_label(name);
+    let record = SmolvmDb::open()?.get_vm(&vm_name)?
+        .ok_or_else(|| smolvm::Error::vm_not_found(&vm_name))?;
+    if record.native_scratch.is_some() {
+        return Err(smolvm::Error::config("connect", "claimed native scratch machine requires matching scratch identity"));
+    }
+    let client = smolvm::agent::AgentClient::connect_required(&smolvm::agent::vm_data_dir(&vm_name).join("agent.sock"), identity)?;
+    let manager = get_vm_manager(name)?;
+    manager.detach();
+    Ok((manager, client))
+}
+
+pub(crate) fn connect_required_claimed(
+    name: &Option<String>,
+    session: &str,
+    scratch_id: &str,
+    plan_digest: &str,
+) -> smolvm::Result<(AgentManager, smolvm::agent::AgentClient, crate::native_scratch::ScratchProducer)> {
+    let mut session_identity = [0; 16];
+    hex::decode_to_slice(session, &mut session_identity)
+        .map_err(|_| smolvm::Error::config("execution session", "expected 32 hex digits"))?;
+    let vm_name = vm_label(name);
+    let record = SmolvmDb::open()?.get_vm(&vm_name)?
+        .ok_or_else(|| smolvm::Error::vm_not_found(&vm_name))?;
+    let identity = record.native_scratch.as_ref()
+        .ok_or_else(|| smolvm::Error::config("connect", "machine is not a claimed native scratch allocation"))?;
+    if identity.scratch_id != scratch_id || identity.plan_digest != plan_digest {
+        return Err(smolvm::Error::agent_conflict("connect", "scratch identity does not match the machine record"));
+    }
+    if record.disk_profile != Some(smolvm::data::disk::DiskProfile::PrivateRawV1) {
+        return Err(smolvm::Error::config("connect", "claimed native scratch machine is outside private-raw-v1"));
+    }
+    let producer = crate::native_scratch::acquire_producer(&vm_name, scratch_id, plan_digest)?;
+    let manager = AgentManager::for_claimed_existing_private_raw_vm(
+        &vm_name,
+        record.storage_gb,
+        record.overlay_gb,
+        identity,
+    )?;
+    let client = smolvm::agent::AgentClient::connect_required(
+        &smolvm::agent::vm_data_dir(&vm_name).join("agent.sock"),
+        session_identity,
+    )?;
+    manager.detach();
+    Ok((manager, client, producer))
 }
 
 /// CLI wrapper around `state_probe::recover_if_unreachable` that
@@ -249,6 +303,10 @@ mod exec_recovery_tests {
             RecordState::Running
         );
     }
+}
+
+fn can_reconcile_guest_probe_state(record: &VmRecord) -> bool {
+    record.native_scratch.is_none() && record.state == RecordState::Running
 }
 
 /// Print command output and exit with the given code.
@@ -611,6 +669,7 @@ pub struct CreateVmParams {
     pub block_io: smolvm::data::resources::BlockIoEngine,
     /// When guest disk writes must reach the host's disk (`--disk-durability`).
     pub disk_durability: smolvm::data::resources::DiskDurability,
+    pub disk_profile: Option<smolvm::data::disk::DiskProfile>,
     /// Host disks attached beyond storage and overlay (`--disk`).
     pub disks: Vec<smolvm::data::disk::AttachedDisk>,
     /// Shared cache disk (`--cache-disk`).
@@ -748,6 +807,12 @@ impl CreateVmReservation {
         })
     }
 
+    pub(crate) fn reserve_with_token(name: &str, token: String) -> smolvm::Result<Self> {
+        Ok(Self {
+            lease: smolvm::db::VmCreationLease::reserve_with_token(SmolvmDb::open()?, name, token)?,
+        })
+    }
+
     pub(crate) fn commit(&self, record: &VmRecord) -> smolvm::Result<()> {
         self.lease.commit(record)
     }
@@ -801,12 +866,21 @@ pub(crate) fn warn_record_hosts_blocked_by_private_floor(record: &VmRecord) {
 /// The record `machine create` would write for these parameters, through
 /// the same rules as every other creation path.
 pub(crate) fn build_vm_record(params: &CreateVmParams) -> smolvm::Result<VmRecord> {
-    smolvm::machine_spec::resolve(
+    if params.disk_profile == Some(smolvm::data::disk::DiskProfile::PrivateRawV1) {
+        smolvm::data::disk::DiskProfile::private_raw_geometry(
+            params.storage_gb,
+            params.overlay_gb,
+        )
+        .map_err(|reason| smolvm::Error::config("validate private raw geometry", reason))?;
+    }
+    let mut record = smolvm::machine_spec::resolve(
         smolvm::machine_spec::SpecSource::from_image(params.image.as_deref()),
         params.to_create_spec()?,
         smolvm::machine_spec::Caller::Cli,
     )?
-    .to_record(&params.name)
+    .to_record(&params.name)?;
+    record.disk_profile = params.disk_profile;
+    Ok(record)
 }
 
 impl CreateVmParams {
@@ -839,6 +913,7 @@ impl CreateVmParams {
             overlay_gb,
             block_io,
             disk_durability,
+            disk_profile: _,
             disks,
             cache_disk,
             allowed_cidrs,
@@ -1569,6 +1644,7 @@ fn boot_prepared_fork(
                 ..Default::default()
             },
             &prep.startup_lock,
+            None,
         )
         .map(|stop_after_workload| debug_assert!(!stop_after_workload))
     };
@@ -1772,6 +1848,7 @@ pub(crate) fn default_workload_to_image(
 
 #[derive(Default)]
 pub struct StartOptions {
+    pub execution_lease: Option<smolvm::execution_lease::LeaseSpec>,
     pub no_workload: bool,
     pub external_interceptor: Option<smolvm_protocol::InterceptEndpoint>,
     /// Reuse an image digest resolved at most this many seconds ago when
@@ -1781,6 +1858,64 @@ pub struct StartOptions {
     /// Credentials for the first start's image pull, ahead of the registry
     /// config. Only the image seed builder passes them (over stdin).
     pub registry_auth: Option<smolvm::registry::RegistryAuth>,
+}
+
+fn validate_guarded_start(record: &smolvm::config::VmRecord, no_workload: bool) -> smolvm::Result<()> {
+    if !no_workload {
+        return Err(smolvm::Error::config("execution lease", "guarded start requires --no-workload"));
+    }
+    if !record.init_completed {
+        if !record.init.is_empty() {
+            return Err(smolvm::Error::config("execution lease", "prepare init before guarded start"));
+        }
+        let prepared_image = record.source_smolmachine.is_some() || record.packed_image_on_storage
+            || record.image.as_deref().is_some_and(smolvm::data::image_source::is_local_ref);
+        if record.image.is_some() && !prepared_image {
+            return Err(smolvm::Error::config("execution lease", "prepare image storage before guarded start"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn native_scratch_start_record_valid(
+    record: &smolvm::config::VmRecord,
+    restoring_checkpoint: bool,
+) -> bool {
+    record.disk_profile == Some(smolvm::data::disk::DiskProfile::PrivateRawV1)
+        && (!record.forkable_on_start() || restoring_checkpoint)
+        && record.init.is_empty()
+        && record.mounts.is_empty()
+        && record.staged_mounts.is_empty()
+        && record.disks.is_empty()
+        && record.cache_disk.is_none()
+        && record.disk_volumes.is_empty()
+        && record.remote_volumes.is_empty()
+        && !record.ssh_agent
+        && !record.docker_socket
+        && record.credential_policy.is_none()
+        && !record.credentials_supplied_by_api
+        && record.credential_placeholders.is_empty()
+        && record.secret_refs.is_empty()
+        && record.published_sockets.is_empty()
+        && record.source_smolmachine.is_none()
+        && record.source_registry_ref.is_none()
+        && record.image_origin.is_none()
+        && record.image_origin_digest.is_none()
+        && !record.external_interceptor_required
+        && !record.mediated_egress_required
+        && !record.cuda
+        && record.gpu != Some(true)
+        && record.nested_virt != Some(true)
+        && record.rosetta != Some(true)
+        && record.cuda_fork_pool_size.is_none()
+        && record.cuda_vram_limit_mib.is_none()
+        && !record.detached
+        && !record.ephemeral
+        && !record.stop_on_exit
+        && record.golden.is_none()
+        && record.fork_generation.is_none()
+        && !record.forkpoint_held
+        && !record.runtime_managed
 }
 
 /// Start a named machine that has a config record.
@@ -1796,8 +1931,38 @@ pub fn start_vm_named(
     fork: ForkLaunch,
     options: StartOptions,
 ) -> smolvm::Result<()> {
+    let _scratch_access = smolvm::native_scratch::acquire_unclaimed_access(name)?;
     let db = SmolvmDb::open()?;
-    start_vm_named_with_db(&db, name, proxy, no_proxy, from_snapshot, fork, options)
+    start_vm_named_with_db(&db, name, proxy, no_proxy, from_snapshot, fork, options, None)
+}
+
+pub(crate) struct NativeScratchStart {
+    pub scratch_id: String,
+    pub plan_digest: String,
+    pub ready_result: std::fs::File,
+}
+
+pub(crate) struct NativeScratchCreate {
+    pub scratch_id: String,
+    pub incarnation: String,
+    pub plan_digest: String,
+    pub activation_effect_budget_bytes: u64,
+    pub capture_effect_budget_bytes: u64,
+    pub retained_input_checkpoint_bytes: u64,
+    pub source_digest: Option<String>,
+}
+
+pub(crate) fn start_vm_named_supervised(
+    name: &str,
+    proxy: Option<&str>,
+    no_proxy: Option<&str>,
+    from_snapshot: bool,
+    fork: ForkLaunch,
+    options: StartOptions,
+    scratch: NativeScratchStart,
+) -> smolvm::Result<()> {
+    let db = SmolvmDb::open()?;
+    start_vm_named_with_db(&db, name, proxy, no_proxy, from_snapshot, fork, options, Some(scratch))
 }
 
 fn start_vm_named_with_db(
@@ -1808,6 +1973,7 @@ fn start_vm_named_with_db(
     from_snapshot: bool,
     fork: ForkLaunch,
     options: StartOptions,
+    scratch_start: Option<NativeScratchStart>,
 ) -> smolvm::Result<()> {
     let _admission = db.admit_workload_mutation(Some(name), &[])?;
     let startup_lock = smolvm::agent::fork::lock_fork_source(name)?;
@@ -1820,6 +1986,7 @@ fn start_vm_named_with_db(
         fork,
         options,
         &startup_lock,
+        scratch_start,
     )?;
     drop(startup_lock);
     if stop_after_workload {
@@ -1844,9 +2011,11 @@ fn start_vm_named_locked(
     mut fork: ForkLaunch,
     options: StartOptions,
     _startup_lock: &smolvm::agent::fork::ForkSourceLock,
+    mut scratch_start: Option<NativeScratchStart>,
 ) -> smolvm::Result<bool> {
     use smolvm::Error;
     let StartOptions {
+        execution_lease,
         no_workload,
         external_interceptor,
         seed_digest_ttl,
@@ -1860,11 +2029,35 @@ fn start_vm_named_locked(
     // Direct DB lookup — 1 read cycle instead of loading everything
     let mut record = db.get_vm(name)?.ok_or_else(|| Error::vm_not_found(name))?;
     require_host_credential_values(name, &record, external_interceptor.is_some())?;
+    let restoring_checkpoint =
+        smolvm::portable_checkpoint::pending_dir(&smolvm::agent::vm_data_dir(name)).is_some();
+    let mut scratch_producer = match (&record.native_scratch, scratch_start.as_ref()) {
+        (None, None) => None,
+        (Some(identity), Some(start))
+            if identity.scratch_id == start.scratch_id && identity.plan_digest == start.plan_digest =>
+        {
+            if execution_lease.is_none()
+                || !no_workload
+                || fork.forkable
+                || fork.pool_size.is_some()
+                || fork.vram_limit_mib.is_some()
+                || external_interceptor.is_some()
+                || mediated_egress
+                || record.external_interceptor_required
+                || record.mediated_egress_required
+                || !native_scratch_start_record_valid(&record, restoring_checkpoint)
+            {
+                return Err(Error::config("start native scratch machine", "record is outside the supervised private-raw profile"));
+            }
+            Some(crate::native_scratch::acquire_supervised_start(name, &start.scratch_id, &start.plan_digest)?)
+        }
+        (Some(_), _) => return Err(Error::config("start machine", "claimed native scratch machines require matching supervised start")),
+        (None, Some(_)) => return Err(Error::config("start machine", "scratch identity does not match a claimed machine")),
+    };
+    if execution_lease.is_some() { validate_guarded_start(&record, no_workload)?; }
     // A durable checkpoint restores the already-running guest and workload just
     // like an in-memory fork snapshot. Capture this before finalization consumes
     // the one-shot payload, so the workload is not launched twice.
-    let restoring_checkpoint =
-        smolvm::portable_checkpoint::pending_dir(&smolvm::agent::vm_data_dir(name)).is_some();
     let from_snapshot = from_snapshot || restoring_checkpoint;
     if let Some(endpoint) = &external_interceptor {
         smolvm::agent::validate_external_interceptor(
@@ -1879,7 +2072,7 @@ fn start_vm_named_locked(
     // to repeat `--forkable`. Older records that persisted a CUDA pool before
     // the explicit field existed get the same behavior, but clones remain
     // leaves even though they inherit the golden's CUDA capacity policy.
-    if record.forkable_on_start() {
+    if record.forkable_on_start() && scratch_producer.is_none() {
         fork.forkable = true;
     }
 
@@ -1896,6 +2089,7 @@ fn start_vm_named_locked(
             ));
         }
         RecordState::Running => {
+            if execution_lease.is_some() { return Err(Error::config("execution lease", "a fresh guard requires a stopped machine")); }
             if external_interceptor.is_some() {
                 return Err(Error::config(
                     "egress interceptor",
@@ -1907,6 +2101,9 @@ fn start_vm_named_locked(
             return Ok(false);
         }
         RecordState::Unreachable => {
+            if scratch_producer.is_some() {
+                return Err(Error::agent_conflict("start native scratch machine", "previous VMM death is not confirmed by the claimed process record"));
+            }
             // Zombie VMM: kill it, clear the record, fall through to
             // a clean fresh start.
             // If the zombie cannot be confirmed dead, fail instead of
@@ -1941,10 +2138,9 @@ fn start_vm_named_locked(
             ));
         }
         RecordState::Stopped | RecordState::Created | RecordState::Failed => {
-            // Normal start path. Kill any orphaned _boot-vm process left by
-            // a previous failed start — if one is holding ports/sockets, this
-            // fresh start would hit the same error without this cleanup.
-            kill_orphaned_boot_process(name);
+            if scratch_producer.is_none() {
+                kill_orphaned_boot_process(name);
+            }
         }
     }
 
@@ -1980,7 +2176,7 @@ fn start_vm_named_locked(
     };
     // A machine with no network cannot pull its registry image in-guest; the
     // host fetches it instead. A restore resumes a guest that already has it.
-    if !from_snapshot {
+    if !from_snapshot && execution_lease.is_none() {
         record = smolvm::image_store::pin_for_start_with_download_notice(
             db,
             name,
@@ -2031,25 +2227,34 @@ fn start_vm_named_locked(
 
     // A fresh registry-image machine starts on a shared seed of its image, so
     // the guest finds the image already pulled. Best-effort: without a seed the
-    // guest pulls as before. A Ctrl-C or SIGTERM during a seed build deletes
-    // the builder machine and ends the command; this machine stays created.
-    let interrupted = smolvm::image_seed::interruptible(|| {
-        smolvm::image_seed::seed_first_start_with_download_notice(
-            name,
-            &record,
-            from_snapshot,
-            seed_digest_ttl,
-            proxy,
-            no_proxy,
-            print_image_download_notice,
-        )
-    });
-    if let Some(signal) = interrupted {
-        smolvm::image_seed::exit_by_signal(signal);
+    if execution_lease.is_none() {
+        // guest pulls as before. A Ctrl-C or SIGTERM during a seed build deletes
+        // the builder machine and ends the command; this machine stays created.
+        let interrupted = smolvm::image_seed::interruptible(|| {
+            smolvm::image_seed::seed_first_start_with_download_notice(
+                name,
+                &record,
+                from_snapshot,
+                seed_digest_ttl,
+                proxy,
+                no_proxy,
+                print_image_download_notice,
+            )
+        });
+        if let Some(signal) = interrupted {
+            smolvm::image_seed::exit_by_signal(signal);
+        }
     }
 
     // Start agent VM
-    let manager = AgentManager::for_vm_record(&record)
+    let admission = if scratch_producer.is_some() {
+        crate::agent::RecordLaunchAdmission::ClaimedNativeScratch
+    } else if execution_lease.is_some() {
+        crate::agent::RecordLaunchAdmission::GuardedExecution
+    } else {
+        crate::agent::RecordLaunchAdmission::Unrestricted
+    };
+    let manager = AgentManager::for_record_launch(&record, admission)
         .map_err(|e| Error::agent("create agent manager", e.to_string()))?;
 
     let mount_info = if !mounts.is_empty() {
@@ -2096,6 +2301,7 @@ fn start_vm_named_locked(
         // `machine start` leaves the VM running after this CLI exits, even
         // when a wrapper selects its boot executable with SMOLVM_BOOT_BINARY.
         watch_parent: Some(false),
+        execution_lease,
         ssh_agent_socket,
         cuda: record.cuda,
         expose_docker: record.docker_socket,
@@ -2112,12 +2318,14 @@ fn start_vm_named_locked(
         // 0700 data dir.
         uid_share_dir: record.vm_uid_owner().map(smolvm::agent::vm_data_dir),
         ..Default::default()
+    };
+    if scratch_producer.is_none() {
+        features = features.with_packed_layers_with_mode(
+            &smolvm::agent::machine_layers_cache_dir(name),
+            record.packed_layer_source(),
+            record.image.is_none(),
+        )?;
     }
-    .with_packed_layers_with_mode(
-        &smolvm::agent::machine_layers_cache_dir(name),
-        record.packed_layer_source(),
-        record.image.is_none(),
-    )?;
     // Fork params (forkable base / clone-from-snapshot) — carried per-launch into
     // the boot subprocess's env by the manager, not via process-global env vars.
     features.forkable = fork.forkable;
@@ -2129,7 +2337,7 @@ fn start_vm_named_locked(
     // A machine created from a local image archive/dir persists a `local:…`
     // reference; re-derive its virtiofs mount dir so the guest assembles the
     // rootfs from it instead of pulling.
-    if features.packed_layers_dir.is_none() {
+    if scratch_producer.is_none() && features.packed_layers_dir.is_none() {
         if let Some(dir) = record.local_image_layers_dir() {
             features.packed_layers_dir = Some(dir);
         }
@@ -2137,6 +2345,22 @@ fn start_vm_named_locked(
 
     if restoring_checkpoint {
         smolvm::portable_checkpoint::prefetch_restore_memory(&smolvm::agent::vm_data_dir(name));
+    }
+
+    if let Some(producer) = scratch_producer.as_ref() {
+        #[cfg(unix)]
+        {
+            crate::native_scratch::verify_relaunch_allowed(name, &producer.identity)?;
+            let launch = crate::native_scratch::new_launch()?;
+            crate::native_scratch::publish_launch(name, &producer.identity, launch.clone())?;
+            manager.configure_native_scratch_supervision(
+                producer.identity.clone(),
+                launch.launch_id,
+                producer.child_lock_fd(),
+            )?;
+        }
+        #[cfg(not(unix))]
+        return Err(Error::config("supervise native scratch start", "managed scratch requires a Unix host"));
     }
 
     let _ = manager
@@ -2179,12 +2403,12 @@ fn start_vm_named_locked(
     // the env handed to guest commands (init + workload entrypoint). Only the
     // refs persist on the record/DB; the resolved plaintext lives in `exec_env`
     // for the duration of this call and never leaves the host or reaches the DB.
-    let exec_env = record_env_with_secrets(&record)?;
+    let exec_env = if execution_lease.is_some() { Vec::new() } else { record_env_with_secrets(&record)? };
 
     // On first boot, pull the image and run init commands. On subsequent
     // starts, skip both — image manifests/layers persist on the storage disk
     // and the container overlay is remounted (not recreated).
-    if !record.init_completed {
+    if !record.init_completed && execution_lease.is_none() {
         let uses_packed_layers = record.source_smolmachine.is_some()
             || record
                 .image
@@ -2255,7 +2479,7 @@ fn start_vm_named_locked(
                 r.init_completed = true;
             });
         }
-    } else if !record.init.is_empty() {
+    } else if !record.init.is_empty() && execution_lease.is_none() {
         println!(
             "Init already completed, skipping {} command(s)",
             record.init.len()
@@ -2312,7 +2536,7 @@ fn start_vm_named_locked(
         // (its effects are in the restored memory/disk), so don't re-run it.
         let mut bare_cmd = record.entrypoint.clone();
         bare_cmd.extend(record.cmd.clone());
-        if !bare_cmd.is_empty() && !from_snapshot {
+        if !bare_cmd.is_empty() && !from_snapshot && !no_workload {
             // Reuse the secrets already resolved into `exec_env` above — avoids
             // a second store load + decrypt and a duplicate audit-log record.
             // The plaintext stays in this vector and never touches the record/DB.
@@ -2336,12 +2560,25 @@ fn start_vm_named_locked(
         // Persist running state. The 15s busy_timeout handles SQLite contention
         // from concurrent starts — no application-level retry needed.
         let pid_start_time = pid.and_then(smolvm::process::process_start_time);
-        if let Err(e) = db.update_vm(name, |r| {
-            r.state = RecordState::Running;
-            r.pid = pid;
-            r.pid_start_time = pid_start_time;
-            r.engine_build = Some(smolvm::ENGINE_BUILD.to_string());
-        }) {
+        let update = if let Some(producer) = scratch_producer.as_ref() {
+            db.update_vm_native_scratch(name, &producer.identity, |r| {
+                r.state = RecordState::Running;
+                r.pid = pid;
+                r.pid_start_time = pid_start_time;
+                r.engine_build = Some(smolvm::ENGINE_BUILD.to_string());
+            })
+        } else {
+            db.update_vm(name, |r| {
+                r.state = RecordState::Running;
+                r.pid = pid;
+                r.pid_start_time = pid_start_time;
+                r.engine_build = Some(smolvm::ENGINE_BUILD.to_string());
+            })
+        };
+        if let Err(e) = update {
+            if scratch_producer.is_some() {
+                return Err(e);
+            }
             tracing::warn!(error = %e, vm = %name, "failed to persist running state");
         }
     }
@@ -2353,7 +2590,14 @@ fn start_vm_named_locked(
         println!("Mediation machine ID: {id}");
     }
 
-    // Keep VM running (persistent)
+    if let Some(mut start) = scratch_start.take() {
+        if let Some(producer) = scratch_producer.as_mut() {
+            producer.downgrade_to_shared()?;
+        }
+        manager.write_native_scratch_start_ready(name, &mut start.ready_result)?;
+        manager.wait_native_scratch_supervisor()?;
+        return Ok(false);
+    }
     manager.detach();
     Ok(stop_after_workload)
 }
@@ -2637,6 +2881,7 @@ pub fn stop_vm_named_with_timeout(
     name: &str,
     stop_timeout: Option<std::time::Duration>,
 ) -> smolvm::Result<()> {
+    let _scratch_access = smolvm::native_scratch::acquire_unclaimed_access(name)?;
     let _admission = SmolvmDb::open()?.admit_workload_mutation(Some(name), &[])?;
     // Serialize against fork capture in this or another process. Stopping the
     // VMM between snapshot preparation and clone registration can otherwise
@@ -2995,6 +3240,7 @@ fn ensure_fork_base_delete_is_safe(
 
 /// Delete a named machine configuration.
 pub fn delete_vm(name: &str, force: bool, options: DeleteVmOptions) -> smolvm::Result<()> {
+    let _scratch_access = smolvm::native_scratch::acquire_unclaimed_access(name)?;
     let _admission = SmolvmDb::open()?.admit_machine_deletion(name)?;
     let fork_source_lock = smolvm::agent::fork::lock_fork_source(name)?;
     let config = SmolvmConfig::load()?;
@@ -3613,8 +3859,6 @@ fn published_port_states(
 /// CLI builds its local `ls --json` and `status --json` rows from it too, so
 /// both CLIs report a local machine with the same fields.
 pub fn machine_status_json(name: &str, record: &VmRecord) -> serde_json::Value {
-    // Resolve via vsock probe so the JSON reflects truth (Unreachable vs
-    // Running) instead of trusting the PID-only check.
     let actual_state = smolvm::agent::state_probe::resolve_state(name, record);
     // What the machine runs as when it is running, else what its next start
     // launches: `machine start --branchable` is not on the record.
@@ -4118,6 +4362,7 @@ pub fn resize_vm(
     use smolvm::config::RecordState;
     use smolvm::db::SmolvmDb;
 
+    let _scratch_access = smolvm::native_scratch::acquire_unclaimed_access(name)?;
     let db = SmolvmDb::open()?;
     let record = db
         .get_vm(name)?
@@ -5387,7 +5632,7 @@ mod mount_socket_placeholder_tests {
 #[cfg(test)]
 mod status_dns_tests {
     use super::machine_status_json;
-    use smolvm::config::VmRecord;
+    use smolvm::config::{NativeScratchIdentity, RecordState, VmRecord};
 
     #[test]
     fn status_preserves_folder_modes_order_and_port_protocols() {
@@ -5457,6 +5702,78 @@ mod status_dns_tests {
             status["dns_options"],
             serde_json::json!(["timeout:1", "use-vc"])
         );
+    }
+
+    #[test]
+    fn status_listing_preserves_claimed_lifecycle_state() {
+        let pid = std::process::id() as i32;
+        let mut record = VmRecord::new(
+            format!("claimed-status-{pid}"),
+            1,
+            512,
+            vec![],
+            vec![],
+            false,
+        );
+        record.state = RecordState::Running;
+        record.pid = Some(pid);
+        record.pid_start_time = smolvm::process::process_start_time(pid);
+        record.native_scratch = Some(NativeScratchIdentity {
+            scratch_id: "a3fd0c22-8e79-4e0b-a2cc-0c89e7397c4a".into(),
+            incarnation: "1".into(),
+            plan_digest: format!("sha256:{}", "a".repeat(64)),
+        });
+
+        let status = machine_status_json(&record.name, &record);
+
+        assert_eq!(status["state"], "running");
+        assert!(!super::can_reconcile_guest_probe_state(&record));
+        assert_eq!(record.state, RecordState::Running);
+    }
+}
+
+#[cfg(test)]
+mod guarded_start_tests {
+    use super::*;
+
+    #[test]
+    fn fresh_bare_scratch_record_can_start_before_image_initialization() {
+        let mut record = smolvm::config::VmRecord::new("fresh".into(), 1, 256, vec![], vec![], false);
+        record.disk_profile = Some(smolvm::data::disk::DiskProfile::PrivateRawV1);
+        assert!(!record.init_completed);
+        assert!(native_scratch_start_record_valid(&record, false));
+        record.init.push("touch /must-not-run".into());
+        assert!(!native_scratch_start_record_valid(&record, false));
+    }
+
+    #[test]
+    fn claimed_private_restore_can_resume_checkpoint_ram_without_fork_base() {
+        let mut record = smolvm::config::VmRecord::new("restored".into(), 1, 256, vec![], vec![], false);
+        record.disk_profile = Some(smolvm::data::disk::DiskProfile::PrivateRawV1);
+        record.forkable = true;
+        assert!(!native_scratch_start_record_valid(&record, false));
+        assert!(native_scratch_start_record_valid(&record, true));
+    }
+
+    #[test]
+    fn guarded_start_refuses_bootstrap_work_before_vm_allocation() {
+        for mode in ["missing-no-workload", "pending-init", "unprepared-image"] {
+            let directory = tempfile::tempdir().unwrap();
+            let name = format!("guard-{}", directory.path().file_name().unwrap().to_str().unwrap().trim_start_matches('.'));
+            let db = SmolvmDb::open_at(&directory.path().join("machines.db")).unwrap();
+            let mut record = smolvm::config::VmRecord::new(name.clone(), 1, 256, vec![], vec![], false);
+            if mode == "pending-init" { record.init.push("touch /must-not-run".into()); }
+            if mode == "unprepared-image" { record.image = Some("registry.invalid/never-pull:latest".into()); }
+            db.insert_vm(&name, &record).unwrap();
+            let result = start_vm_named_with_db(&db, &name, None, None, false, ForkLaunch::default(), StartOptions {
+                execution_lease: Some(smolvm::execution_lease::LeaseSpec { window_ms: 1000, limit_ms: 10000 }),
+                no_workload: mode != "missing-no-workload",
+                ..Default::default()
+            }, None);
+            assert!(matches!(result, Err(smolvm::Error::Config { .. })), "{mode}: {result:?}");
+            assert!(!smolvm::agent::vm_data_dir(&name).exists(), "{mode} allocated a VM directory");
+            assert_eq!(db.get_vm(&name).unwrap().unwrap().image, record.image);
+        }
     }
 }
 

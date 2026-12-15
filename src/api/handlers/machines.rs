@@ -30,6 +30,7 @@ use axum::{
 };
 use futures_util::StreamExt;
 use std::future::Future;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1012,8 +1013,10 @@ fn checkpoint_capture_error(error: crate::Error) -> ApiError {
 
 /// Stream a running machine's complete live state as a `.checkpoint`.
 /// Options for a checkpoint capture.
-#[derive(Debug, Default, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize)]
 pub struct CaptureCheckpointQuery {
+    /// Maximum cumulative logical bytes the node may create for this capture.
+    pub capture_budget_bytes: NonZeroU64,
     /// Stable id to file the produced artifact under in the node-local cache,
     /// so a later restore of this checkpoint on this node needs no download.
     pub cache_key: Option<String>,
@@ -1077,12 +1080,41 @@ pub async fn capture_portable_checkpoint(
         .map(checked_upload_urls)
         .transpose()?;
     let defer_upload = capture_options.defer_upload.unwrap_or(false);
-    if defer_upload {
-        let Some(key) = capture_options.cache_key.as_deref() else {
-            return Err(ApiError::BadRequest(
+    let deferred_upload_key = if defer_upload {
+        Some(capture_options.cache_key.clone().ok_or_else(|| {
+            ApiError::BadRequest(
                 "defer_upload needs a cache_key to upload the artifact by later".into(),
-            ));
-        };
+            )
+        })?)
+    } else {
+        None
+    };
+
+    let prepared_cache_budget_bytes = capture_options.cache_key.as_ref().map(|_| {
+        std::env::var("SMOLVM_PREPARED_CHECKPOINT_CACHE_MAX_BYTES")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or_else(crate::portable_checkpoint::prepared_checkpoint_budget)
+    });
+    let incremental = capture_options.incremental.unwrap_or(false);
+    let force_full = capture_options.force_full.unwrap_or(false);
+    let native_options = crate::portable_checkpoint::CaptureOptions {
+        capture_budget_bytes: Some(capture_options.capture_budget_bytes),
+        prepared_cache_budget_bytes,
+        host_mounts: false,
+        store_dir: incremental.then(crate::checkpoint_delta::node_store),
+        staging_dir: None,
+        lib_dir: None,
+        rootfs_dir: None,
+        source_resume: crate::portable_checkpoint::SourceResume::BeforePackaging,
+    };
+    let preflight = crate::portable_checkpoint::preflight_capture_budget(
+        &name,
+        &native_options,
+        false,
+    )
+    .map_err(checkpoint_capture_error)?;
+    if let Some(key) = deferred_upload_key.as_deref() {
         pending_checkpoint_upload_path(key)?;
     }
 
@@ -1099,14 +1131,6 @@ pub async fn capture_portable_checkpoint(
     let artifact = transfer.path().join(format!("{name}.smolcheckpoint"));
     let capture_name = name.clone();
     let capture_path = artifact.clone();
-    let prepared_cache_budget_bytes = capture_options.cache_key.as_ref().map(|_| {
-        std::env::var("SMOLVM_PREPARED_CHECKPOINT_CACHE_MAX_BYTES")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or_else(crate::portable_checkpoint::prepared_checkpoint_budget)
-    });
-    let incremental = capture_options.incremental.unwrap_or(false);
-    let force_full = capture_options.force_full.unwrap_or(false);
     // Keep staging alive until the background capture finishes, even on disconnect.
     let (transfer, result) = with_owned_transfer(transfer, move |_dir| {
         if incremental {
@@ -1114,6 +1138,8 @@ pub async fn capture_portable_checkpoint(
                 &capture_name,
                 &capture_path,
                 force_full,
+                &native_options,
+                preflight,
                 move || drop(guard),
             )
             .map(|capture| (capture.result.clone(), None, Some(capture)));
@@ -1121,11 +1147,9 @@ pub async fn capture_portable_checkpoint(
         crate::portable_checkpoint::capture_to_path_deferring_retention(
             &capture_name,
             &capture_path,
-            &crate::portable_checkpoint::CaptureOptions {
-                prepared_cache_budget_bytes,
-                ..Default::default()
-            },
+            &native_options,
             crate::portable_checkpoint::DEFAULT_HISTORY,
+            preflight,
             move || drop(guard),
         )
         .map(|(result, retention)| (result, retention, None))
@@ -3101,6 +3125,15 @@ async fn create_machine_to_end(
     // Refused before any image pull or disk work, so a server that has not opted
     // in never builds a nested machine.
     state.ensure_nested_virt_allowed(req.nested_virt)?;
+    let name = req.name.clone().unwrap_or_else(generate_machine_name);
+    validate_vm_name(&name, "machine name").map_err(ApiError::BadRequest)?;
+    let _scratch_access = crate::native_scratch::acquire_unclaimed_access(&name)
+        .map_err(ApiError::from)?;
+    if let Some(record) = state.lookup_vm(&name).await? {
+        crate::native_scratch::require_unclaimed_record(&record, "create machine")
+            .map_err(ApiError::from)?;
+    }
+    req.name = Some(name.clone());
     #[cfg(target_os = "linux")]
     let _prepared = if let Some(reference) = req
         .from
@@ -3232,12 +3265,6 @@ async fn create_machine_to_end(
     )
     .map_err(ApiError::BadRequest)?;
 
-    // Generate name if not provided, then validate. The on-disk layout uses
-    // a hash-derived directory (see `vm_data_dir`) so name length doesn't
-    // affect the socket path — only character sanity + a generous length
-    // cap are needed.
-    let name = req.name.clone().unwrap_or_else(generate_machine_name);
-    validate_vm_name(&name, "machine name").map_err(ApiError::BadRequest)?;
     // Named volumes, each in the request's namespace. Decided before
     // anything is made: a name that is no volume's, a namespace the host
     // requires and was not given, or a host with no volume store, makes no
@@ -3856,9 +3883,9 @@ async fn create_machine_to_end(
             source_smolmachine
         },
         packed_storage_gib,
-        checkpoint_without_host_layers: manifest_checkpoint
+        checkpoint_image_on_storage: manifest_checkpoint
             .as_ref()
-            .is_some_and(crate::portable_checkpoint::carries_no_host_layers),
+            .is_some_and(crate::portable_checkpoint::checkpoint_image_on_storage),
         disk_overlay_owner,
     });
     complete_result?;
@@ -4356,6 +4383,8 @@ async fn start_machine_transaction(
     body: Bytes,
 ) -> Result<Json<MachineInfo>, ApiError> {
     let _admission = state.db().admit_machine_mutation(&name)?;
+    let _scratch_access = crate::native_scratch::acquire_unclaimed_access(&name)
+        .map_err(ApiError::from)?;
     let request: crate::api::types::StartMachineRequest = optional_json_body(&headers, &body)?;
     let query = query.with_body(&request);
     let registry_auth: Option<crate::registry::RegistryAuth> =
@@ -4390,6 +4419,13 @@ async fn start_machine_transaction(
         .lookup_vm(&name)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
+    crate::native_scratch::require_unclaimed_record(&record, "start machine")
+        .map_err(ApiError::from)?;
+    AgentManager::validate_record_launch(
+        &record,
+        crate::agent::RecordLaunchAdmission::Unrestricted,
+    )
+    .map_err(|error| ApiError::BadRequest(error.to_string()))?;
 
     if record.paused_checkpoint.is_some() {
         return Err(ApiError::Conflict(
@@ -4433,17 +4469,18 @@ async fn start_machine_transaction(
         }
         if !state.machine_exists(&name) {
             // Running in DB but not in registry (startup recovery case).
-            let name_for_repair = name.clone();
-            let manager =
-                tokio::task::spawn_blocking(move || AgentManager::for_vm(&name_for_repair))
-                    .await
-                    .map_err(|e| ApiError::internal(format!("task error: {}", e)))?
-                    .map_err(|e| {
-                        ApiError::internal(format!(
-                            "machine '{}' is running but registry repair failed: {}",
-                            name, e
-                        ))
-                    })?;
+            let launch_record = record.clone();
+            let manager = tokio::task::spawn_blocking(move || {
+                AgentManager::for_existing_vm_record(&launch_record)
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("task error: {}", e)))?
+            .map_err(|e| {
+                ApiError::internal(format!(
+                    "machine '{}' is running but registry repair failed: {}",
+                    name, e
+                ))
+            })?;
 
             state.insert_machine(&name, machine_entry_from_record(&record, manager));
         }
@@ -4643,6 +4680,7 @@ async fn start_machine_transaction(
     let cuda_fork_pool_size = record.cuda_fork_pool_size;
     let cuda_vram_limit_mib = record.cuda_vram_limit_mib;
     let restore_record = record.clone();
+    let launch_record = record.clone();
     let forkable = query.forkable || query.fork_pool_size.is_some() || record.forkable_on_start();
     // A fresh registry-image machine starts on a shared seed of its image (see
     // `image_seed`), authorized with the caller's registry credentials.
@@ -4726,7 +4764,10 @@ async fn start_machine_transaction(
                 tracing::warn!(machine = %name_clone, %error, "no image seed; pulling in the guest");
             }
         }
-        let manager = AgentManager::for_vm_record(&reviewed_record)
+        let manager = AgentManager::for_record_launch(
+            &reviewed_record,
+            crate::agent::RecordLaunchAdmission::Unrestricted,
+        )
             .map_err(|e| format!("failed to create agent manager: {}", e))?;
 
         // Wire pre-extracted layers if this machine was created from a .smolmachine.
@@ -5215,6 +5256,11 @@ pub(crate) async fn fork_machine_inner(
     // A branch of a nested machine is nested too (its saved guest expects VMX),
     // so it needs the same opt-in as creating one.
     if let Some(source) = state.lookup_vm(&golden).await? {
+        AgentManager::validate_record_launch(
+            &source,
+            crate::agent::RecordLaunchAdmission::Unrestricted,
+        )
+        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
         state.ensure_nested_virt_allowed(source.nested_virt.unwrap_or(false))?;
     }
     if coalescable_branch(&req) {
@@ -5992,8 +6038,12 @@ async fn boot_prepared_fork_inner(
         let ports = record.port_mappings();
         let resources = record.vm_resources();
 
-        let manager = AgentManager::for_vm_record(&record)
-            .map_err(|e| format!("failed to create agent manager: {}", e))?;
+        let manager =
+            AgentManager::for_record_launch(
+                &record,
+                crate::agent::RecordLaunchAdmission::Unrestricted,
+            )
+                .map_err(|e| format!("failed to create agent manager: {}", e))?;
 
         let mut features = crate::api::state::build_launch_features(
             Some(&clone_b),
@@ -6283,6 +6333,8 @@ pub struct PauseOperationQuery {
     /// JSON array of pre-signed object-store URLs to upload the saved execution
     /// to in parallel parts, as a capture does, instead of streaming it back.
     pub upload_urls: Option<String>,
+    /// Maximum cumulative logical bytes the pause may create.
+    pub capture_budget_bytes: Option<NonZeroU64>,
 }
 
 /// Save execution durably before stopping the machine.
@@ -6294,7 +6346,20 @@ pub async fn pause_machine(
     Path(name): Path<String>,
     Query(query): Query<PauseOperationQuery>,
 ) -> Result<Json<MachineInfo>, ApiError> {
-    saved_execution_operation(state, name, false, query.operation_id, Default::default()).await
+    let Some(capture_budget_bytes) = query.capture_budget_bytes else {
+        return Err(ApiError::BadRequest(
+            "pause requires a finite capture_budget_bytes query parameter".into(),
+        ));
+    };
+    saved_execution_operation(
+        state,
+        name,
+        false,
+        query.operation_id,
+        Some(capture_budget_bytes),
+        Default::default(),
+    )
+    .await
 }
 
 /// Resume saved execution under the same machine name.
@@ -6330,6 +6395,7 @@ pub async fn resume_machine(
         name,
         true,
         query.operation_id,
+        None,
         crate::embedded::ResumeOptions {
             detached: true,
             external_interceptor,
@@ -6345,6 +6411,7 @@ async fn saved_execution_operation(
     name: String,
     resume: bool,
     operation: Option<String>,
+    capture_budget_bytes: Option<NonZeroU64>,
     mut options: crate::embedded::ResumeOptions,
 ) -> Result<Json<MachineInfo>, ApiError> {
     let guard = state.lifecycle_lock(&name).lock_owned().await;
@@ -6419,9 +6486,9 @@ async fn saved_execution_operation(
             }
             Ok(())
         } else if let Some(operation) = operation {
-            runtime.pause_machine_with_operation(&name, &operation)
+            runtime.pause_machine_with_operation(&name, &operation, capture_budget_bytes)
         } else {
-            runtime.pause_machine(&name)
+            runtime.pause_machine(&name, capture_budget_bytes)
         }
         .map_err(ApiError::from)?;
         if !resume {
@@ -6564,6 +6631,8 @@ async fn stop_machine_transaction(
     query: crate::api::types::StopQuery,
 ) -> Result<Json<MachineInfo>, ApiError> {
     let _admission = state.db().admit_machine_mutation(&name)?;
+    let _scratch_access = crate::native_scratch::acquire_unclaimed_access(&name)
+        .map_err(ApiError::from)?;
     let stop_timeout = query.timeout;
     crate::workload::validate_stop_settings(None, stop_timeout).map_err(ApiError::BadRequest)?;
     let stop_timeout = stop_timeout.map(std::time::Duration::from_secs);
@@ -6586,6 +6655,8 @@ async fn stop_machine_transaction(
         .lookup_vm(&name)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
+    crate::native_scratch::require_unclaimed_record(&record, "stop machine")
+        .map_err(ApiError::from)?;
 
     if record.paused_checkpoint.is_some() {
         // A pause whose RAM image is lost can never be resumed: stopping it
@@ -6896,6 +6967,12 @@ async fn delete_machine_transaction(
     query: DeleteQuery,
 ) -> Result<Json<DeleteResponse>, ApiError> {
     let _admission = state.db().admit_machine_deletion(&name)?;
+    let _scratch_access = crate::native_scratch::acquire_unclaimed_access(&name)
+        .map_err(ApiError::from)?;
+    if let Some(record) = state.lookup_vm(&name).await? {
+        crate::native_scratch::require_unclaimed_record(&record, "delete machine")
+            .map_err(ApiError::from)?;
+    }
     // Cascade: remove the entire lineage deepest-first so every qcow2 overlay
     // disappears before the image that backs it. The read is unlocked, but
     // delete_one re-checks direct dependants under each lifecycle lock, so a
@@ -6982,6 +7059,8 @@ async fn delete_one_transaction(
     force: bool,
 ) -> Result<DeleteResponse, ApiError> {
     let _admission = state.db().admit_machine_deletion(&name)?;
+    let _scratch_access = crate::native_scratch::acquire_unclaimed_access(&name)
+        .map_err(ApiError::from)?;
     // Hold the per-machine lifecycle lock across the whole delete so the layers
     // volume detach (before the data-dir removal) cannot race a concurrent
     // start's acquire+mount+launch (review finding #3). Acquired before the DB
@@ -6997,6 +7076,8 @@ async fn delete_one_transaction(
         .lookup_vm(&name)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
+    crate::native_scratch::require_unclaimed_record(&record, "delete machine")
+        .map_err(ApiError::from)?;
 
     // A forked clone's block disks are copy-on-write overlays backed by this
     // machine's disks, so deleting a golden with live clones would destroy
@@ -7238,6 +7319,8 @@ pub async fn set_machine_ports(
     Path(name): Path<String>,
     Json(req): Json<SetPortsRequest>,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    let _scratch_access = crate::native_scratch::acquire_unclaimed_access(&name)
+        .map_err(ApiError::from)?;
     // Under the lifecycle lock so a start or stop cannot land between reading
     // the state and applying the ports.
     let lifecycle = state.lifecycle_lock(&name);
@@ -7246,6 +7329,8 @@ pub async fn set_machine_ports(
         .lookup_vm(&name)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
+    crate::native_scratch::require_unclaimed_record(&record, "set machine ports")
+        .map_err(ApiError::from)?;
     let running = record.actual_state() == RecordState::Running;
     let ports: Vec<PortMapping> = req.ports.iter().map(PortMapping::from).collect();
     let db = state.db().clone();
@@ -7339,6 +7424,8 @@ pub async fn resize_machine(
     Path(name): Path<String>,
     Json(req): Json<ResizeMachineRequest>,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    let _scratch_access = crate::native_scratch::acquire_unclaimed_access(&name)
+        .map_err(ApiError::from)?;
     // Serialize against start/stop/delete/clone on the same machine: resize
     // reads the state, then grows the disk files and rewrites the record. Without
     // the per-machine lifecycle lock a concurrent start could boot the VM between
@@ -7352,6 +7439,8 @@ pub async fn resize_machine(
         .lookup_vm(&name)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
+    crate::native_scratch::require_unclaimed_record(&record, "resize machine")
+        .map_err(ApiError::from)?;
 
     let actual_state = record.actual_state();
     if actual_state == RecordState::Running {
@@ -8082,6 +8171,8 @@ pub async fn update_machine_egress(
     Path(name): Path<String>,
     Json(req): Json<UpdateEgressRequest>,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    let _scratch_access = crate::native_scratch::acquire_unclaimed_access(&name)
+        .map_err(ApiError::from)?;
     // Serialize against start/stop/delete on the same machine, as resize does:
     // the stopped check below is only meaningful under the lifecycle lock.
     let lifecycle = state.lifecycle_lock(&name);
@@ -10572,6 +10663,36 @@ mod tests {
         assert!(info.egress_rules.is_empty());
         let saved = state.db().get_vm("udp-vm").unwrap().unwrap();
         assert!(saved.egress_rules.is_empty());
+    }
+
+    #[tokio::test]
+    async fn update_egress_rejects_claimed_record_before_live_change() {
+        let (_dir, state) = setup_test_state();
+        let name = "claimed-egress-vm";
+        let mut record = VmRecord::new(name.to_string(), 1, 512, vec![], vec![], true);
+        record.native_scratch = Some(crate::config::NativeScratchIdentity {
+            scratch_id: "123e4567-e89b-42d3-a456-426614174010".into(),
+            incarnation: "1".into(),
+            plan_digest: format!("sha256:{}", "a".repeat(64)),
+        });
+        record.state = RecordState::Running;
+        let token = SmolvmDb::create_reservation_token();
+        assert!(state.db().reserve_vm_create(name, &token).unwrap());
+        assert!(state.db().commit_reserved_vm(name, &token, &record).unwrap());
+
+        let result = update_machine_egress(
+            State(state.clone()),
+            Path(name.into()),
+            Json(serde_json::from_value(serde_json::json!({
+                "allowHosts": ["example.com"]
+            })).unwrap()),
+        )
+        .await;
+
+        assert!(result.is_err());
+        let saved = state.db().get_vm(name).unwrap().unwrap();
+        assert!(saved.egress_rules.is_empty());
+        assert!(saved.native_scratch.is_some());
     }
 
     #[test]

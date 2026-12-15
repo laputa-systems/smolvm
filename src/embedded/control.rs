@@ -202,6 +202,7 @@ pub(crate) fn create_vm_with_workload(
 ) -> Result<()> {
     validate_vm_name(&spec.name, "name")
         .map_err(|reason| Error::config("validate machine name", reason))?;
+    let _scratch_access = crate::native_scratch::acquire_unclaimed_access(&spec.name)?;
     let create = spec.create_spec_with(env, workdir, user, credentials)?;
     create_vm_from_spec(db, &spec.name, spec.image.as_deref(), create)
 }
@@ -302,6 +303,7 @@ pub fn set_egress_policy(
     name: &str,
     policy: &crate::data::network::EgressPolicy,
 ) -> Result<()> {
+    let _scratch_access = crate::native_scratch::acquire_unclaimed_access(name)?;
     let record = get_record(db, name)?;
     let state = record.actual_state();
     if !matches!(state, RecordState::Stopped | RecordState::Created) {
@@ -363,6 +365,7 @@ pub(crate) fn start_vm_with_interceptor(
     name: &str,
     interceptor: Option<smolvm_protocol::InterceptEndpoint>,
 ) -> Result<StartedVm> {
+    let _scratch_access = crate::native_scratch::acquire_unclaimed_access(name)?;
     let startup_lock = crate::agent::fork::lock_fork_source(name)?;
     let record = get_record(db, name)?;
     if record.paused_checkpoint.is_some() {
@@ -374,6 +377,11 @@ pub(crate) fn start_vm_with_interceptor(
     crate::agent::state_probe::refuse_start_while_held_record(db, &record)?;
     // A machine with no network cannot pull its registry image in-guest; the
     // host fetches it instead.
+    let record = get_record(db, name)?;
+    AgentManager::validate_record_launch(
+        &record,
+        crate::agent::RecordLaunchAdmission::Unrestricted,
+    )?;
     let record = crate::image_store::pin_for_start(
         db,
         name,
@@ -401,6 +409,7 @@ pub(crate) fn resume_vm(
     name: &str,
     options: &super::ResumeOptions,
 ) -> Result<StartedVm> {
+    let _scratch_access = crate::native_scratch::acquire_unclaimed_access(name)?;
     let record = get_record(db, name)?;
     let started = launch_from_record(
         &record,
@@ -465,6 +474,10 @@ pub(crate) struct StartedVm {
 /// Boot `record` with the given launch features and return a handle. Shared by
 /// the plain, forkable-golden, and fork-clone start paths so they can't drift.
 fn launch_from_record(record: &VmRecord, features: LaunchFeatures) -> Result<StartedVm> {
+    AgentManager::validate_record_launch(
+        record,
+        crate::agent::RecordLaunchAdmission::Unrestricted,
+    )?;
     // Reconstruct host-backed image devices on every launch.  These devices are
     // part of the libkrun snapshot topology: omitting one while restoring a
     // local-image clone makes krun reject the otherwise-valid checkpoint with
@@ -498,7 +511,10 @@ fn launch_from_record(record: &VmRecord, features: LaunchFeatures) -> Result<Sta
     let manager = if record.is_process_alive() {
         AgentManager::for_existing_vm_record(record)
     } else {
-        AgentManager::for_vm_record(record)
+        AgentManager::for_record_launch(
+            record,
+            crate::agent::RecordLaunchAdmission::Unrestricted,
+        )
     }
     .map_err(|e| Error::agent("create agent manager", e.to_string()))?;
 
@@ -549,6 +565,7 @@ fn launch_from_record(record: &VmRecord, features: LaunchFeatures) -> Result<Sta
 /// `machine start --forkable`, surfaced for the embedded SDK.
 /// Start or reconnect to a forkable VM and retain the actual launch status.
 pub(crate) fn start_forkable_vm(db: &SmolvmDb, name: &str) -> Result<StartedVm> {
+    let _scratch_access = crate::native_scratch::acquire_unclaimed_access(name)?;
     let startup_lock = crate::agent::fork::lock_fork_source(name)?;
     let record = get_record(db, name)?;
     if record.paused_checkpoint.is_some() {
@@ -557,6 +574,10 @@ pub(crate) fn start_forkable_vm(db: &SmolvmDb, name: &str) -> Result<StartedVm> 
             "machine is paused; use resume",
         ));
     }
+    AgentManager::validate_record_launch(
+        &record,
+        crate::agent::RecordLaunchAdmission::Unrestricted,
+    )?;
     let record = db.update_vm_for_record(&record, |record| {
         record.forkable = true;
         Ok(())
@@ -588,6 +609,7 @@ pub fn start_vm_with_netns(
     name: &str,
     netns: std::path::PathBuf,
 ) -> Result<VmHandle> {
+    let _scratch_access = crate::native_scratch::acquire_unclaimed_access(name)?;
     let startup_lock = crate::agent::fork::lock_fork_source(name)?;
     let record = get_record(db, name)?;
     if record.paused_checkpoint.is_some() {
@@ -1013,6 +1035,7 @@ pub(crate) fn stop_vm_record_with_timeout(
 
 /// Remove a VM record and its storage directory.
 pub fn delete_vm(db: &SmolvmDb, name: &str) -> Result<()> {
+    let _scratch_access = crate::native_scratch::acquire_unclaimed_access(name)?;
     let _source_lock = crate::agent::fork::lock_fork_source(name)?;
     delete_vm_locked(db, name)
 }
@@ -1257,6 +1280,17 @@ mod tests {
         let record = spec.to_record().unwrap();
         assert!(record.forkable);
         assert!(record.forkable_on_start());
+    }
+
+    #[test]
+    fn forkable_start_rejects_private_raw_without_mutating_record() {
+        let db = test_db();
+        let mut record = VmRecord::new("private-fork".to_string(), 1, 512, vec![], vec![], false);
+        record.disk_profile = Some(crate::data::disk::DiskProfile::PrivateRawV1);
+        db.insert_vm_if_not_exists(&record.name, &record).unwrap();
+
+        assert!(start_forkable_vm(&db, &record.name).is_err());
+        assert!(!db.get_vm(&record.name).unwrap().unwrap().forkable);
     }
 
     #[test]

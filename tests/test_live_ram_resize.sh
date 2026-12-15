@@ -72,7 +72,7 @@ test "$final_sequence" -gt "$sequence"
 echo "linux_ram_growth_allocation_passed boot=$boot pid=$pid bytes=$bytes locked_kib=$locked block=$block"
 guest 'echo source >/dev/shm/lineage-marker; echo source >/storage/lineage-marker'
 mkdir -m 700 "$root/artifacts"
-machine checkpoint --name "$name" --output "$root/artifacts/grown.checkpoint"
+machine checkpoint --name "$name" --output "$root/artifacts/grown.checkpoint" --capture-budget-bytes 34359738368
 machine delete --name "$name" --force
 name="${name}-restored"
 owned_names=("$name")
@@ -142,7 +142,7 @@ test "$after_kib" -gt "$((before_kib + 120 * 1024))"
 guest 'dd if=/dev/urandom of=/dev/shm/after-clone-growth bs=1048576 count=64'
 clone_hash=$(guest 'sha256sum /dev/shm/after-clone-growth' | awk '{print $1}')
 read -r paused_pid paused_sequence paused_bytes <<<"$(guest 'cat /run/ram-probe-status')"
-machine pause --name "$name"
+machine pause --name "$name" --capture-budget-bytes 34359738368
 machine resume --name "$name"
 test "$(guest 'cat /proc/sys/kernel/random/boot_id')" = "$boot"
 test "$(guest "awk '/^MemTotal:/ {print \$2}' /proc/meminfo")" = "$after_kib"

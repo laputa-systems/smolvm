@@ -285,12 +285,21 @@ impl EmbeddedRuntime {
     }
 
     /// Save execution durably and stop at that exact boundary.
-    pub fn pause_machine(&self, name: &str) -> Result<()> {
-        self.pause_machine_inner(name, None)
+    pub fn pause_machine(
+        &self,
+        name: &str,
+        capture_budget_bytes: Option<std::num::NonZeroU64>,
+    ) -> Result<()> {
+        self.pause_machine_inner(name, None, capture_budget_bytes)
     }
 
     /// Retry a durable pause without ever pausing a later resumed execution.
-    pub fn pause_machine_with_operation(&self, name: &str, operation: &str) -> Result<()> {
+    pub fn pause_machine_with_operation(
+        &self,
+        name: &str,
+        operation: &str,
+        capture_budget_bytes: Option<std::num::NonZeroU64>,
+    ) -> Result<()> {
         if operation.is_empty()
             || operation.len() > 128
             || !operation
@@ -302,10 +311,21 @@ impl EmbeddedRuntime {
                 "invalid pause operation identifier",
             ));
         }
-        self.pause_machine_inner(name, Some(operation))
+        self.pause_machine_inner(name, Some(operation), capture_budget_bytes)
     }
 
-    fn pause_machine_inner(&self, name: &str, operation: Option<&str>) -> Result<()> {
+    fn pause_machine_inner(
+        &self,
+        name: &str,
+        operation: Option<&str>,
+        capture_budget_bytes: Option<std::num::NonZeroU64>,
+    ) -> Result<()> {
+        let capture_budget_bytes = capture_budget_bytes.ok_or_else(|| {
+            Error::config(
+                "pause machine",
+                "a finite checkpoint capture budget is required",
+            )
+        })?;
         // Pause recovery may itself resume a partially captured VMM.
         let _admission = self.db.admit_workload_mutation(Some(name), &[])?;
         self.with_name_lock(name, || {
@@ -382,8 +402,14 @@ impl EmbeddedRuntime {
                     ));
             // A paused machine resumes on this host, so its host mounts come along.
             let pause_options = crate::portable_checkpoint::CaptureOptions {
+                capture_budget_bytes: Some(capture_budget_bytes),
+                prepared_cache_budget_bytes: None,
                 host_mounts: true,
-                ..Default::default()
+                store_dir: None,
+                staging_dir: None,
+                lib_dir: None,
+                rootfs_dir: None,
+                source_resume: crate::portable_checkpoint::SourceResume::BeforePackaging,
             };
             let result = crate::portable_checkpoint::capture_and_stop_to_path(
                 name,
@@ -1725,7 +1751,7 @@ impl EmbeddedRuntime {
         let connection = client
             .clone_stream()
             .map_err(|e| Error::agent("exec connection", e.to_string()))?;
-        if !cancel.attach(connection) {
+        if !cancel.attach(connection.into()) {
             return Ok(());
         }
         // Once cancelled, the caller has no use for the tail of the stream —
@@ -2060,6 +2086,15 @@ impl EmbeddedRuntime {
         let mut names = names.to_vec();
         names.sort_unstable();
         names.dedup();
+        let _scratch_access = names
+            .iter()
+            .map(|name| crate::native_scratch::acquire_unclaimed_access(name))
+            .collect::<Result<Vec<_>>>()?;
+        for name in &names {
+            if let Some(record) = self.db.get_vm(name)? {
+                crate::native_scratch::require_unclaimed_record(&record, "access machine")?;
+            }
+        }
         let locks = names
             .into_iter()
             .map(|name| self.lock_for_name(name))
@@ -2466,7 +2501,7 @@ mod tests {
         assert!(runtime.start_machine("saved").is_err());
         assert!(runtime.connect_or_start_machine("saved").is_err());
         assert!(runtime.started_handle("saved").is_err());
-        assert!(runtime.pause_machine("saved").is_err());
+        assert!(runtime.pause_machine("saved", None).is_err());
         assert!(db
             .get_vm("saved")
             .unwrap()

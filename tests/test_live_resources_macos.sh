@@ -64,7 +64,8 @@ with socket.socket(socket.AF_UNIX) as control:
     reply = control.recv(4096)
     assert b"OK created 3 vCPUs" in reply, reply
 result = subprocess.run([binary, "machine", "checkpoint", "--name", name,
-                         "--output", str(pathlib.Path(root) / "incomplete.smolcheckpoint")],
+                         "--output", str(pathlib.Path(root) / "incomplete.smolcheckpoint"),
+                         "--capture-budget-bytes", "34359738368"],
                         capture_output=True, text=True, timeout=10)
 assert result.returncode != 0, result.stdout
 assert "CPU onlining is incomplete" in result.stdout + result.stderr, result.stdout + result.stderr
@@ -103,7 +104,7 @@ test "$final_sequence" -gt "$sequence"
 echo "mac_cpu_ram_growth_allocation_passed boot=$boot pid=$pid bytes=$bytes locked_kib=$locked block=$block"
 guest 'echo source >/dev/shm/lineage-marker; echo source >/storage/lineage-marker'
 mkdir -m 700 "$root/artifacts"
-machine checkpoint --name "$name" --output "$root/artifacts/grown.smolcheckpoint"
+machine checkpoint --name "$name" --output "$root/artifacts/grown.smolcheckpoint" --capture-budget-bytes 34359738368
 machine delete --name "$name" --force
 name="${name}-restored"
 owned_names=("$name")

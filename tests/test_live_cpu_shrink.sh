@@ -78,7 +78,7 @@ quota 1
 guest 'test "$(cat /sys/devices/system/cpu/online)" = 0'
 machine resize --name "$name" --cpus 2
 mkdir -m 700 "$root/artifacts"
-machine checkpoint --name "$name" --output "$root/artifacts/shrunk.smolcheckpoint"
+machine checkpoint --name "$name" --output "$root/artifacts/shrunk.smolcheckpoint" --capture-budget-bytes 34359738368
 machine delete --name "$name" --force
 owned=()
 name="${name}-restored"
