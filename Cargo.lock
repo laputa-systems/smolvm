@@ -2288,7 +2288,7 @@ dependencies = [
 [[package]]
 name = "krun-socket"
 version = "0.1.0"
-source = "git+https://github.com/smol-machines/libkrun?rev=4d910e78891e657072abf9c5de7c7c9af2b63f08#4d910e78891e657072abf9c5de7c7c9af2b63f08"
+source = "git+https://github.com/laputa-systems/libkrun?rev=90fce21cc9be5e9feeb3df1f9d6396b6f6d5dfde#90fce21cc9be5e9feeb3df1f9d6396b6f6d5dfde"
 dependencies = [
  "getrandom 0.3.4",
  "junction",

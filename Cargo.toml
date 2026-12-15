@@ -74,7 +74,7 @@ libloading = "0.8"
 # bridges. std has no UnixStream on Windows, but socket2 (Domain::UNIX) works
 # on Windows 10 1809+. See src/platform/uds.rs.
 socket2 = "0.6"
-krun-socket = { git = "https://github.com/smol-machines/libkrun", rev = "4d910e78891e657072abf9c5de7c7c9af2b63f08" }
+krun-socket = { git = "https://github.com/laputa-systems/libkrun", rev = "90fce21cc9be5e9feeb3df1f9d6396b6f6d5dfde" }
 smolvm-paths = { path = "crates/smolvm-paths", version = "1.40.12" }
 sha1 = "0.10"
 sha2 = "0.10"
