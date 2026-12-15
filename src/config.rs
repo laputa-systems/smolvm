@@ -351,12 +351,14 @@ impl SmolvmConfig {
     where
         F: FnOnce(&mut VmRecord),
     {
-        if let Some(record) = self.vms.get_mut(id) {
-            f(record);
-            // Persist to database
-            Some(self.db.insert_vm(id, record))
-        } else {
-            None
+        let mut updated = self.vms.get(id)?.clone();
+        f(&mut updated);
+        match self.db.insert_vm(id, &updated) {
+            Ok(()) => {
+                self.vms.insert(id.to_owned(), updated);
+                Some(Ok(()))
+            }
+            Err(error) => Some(Err(error)),
         }
     }
 
@@ -449,6 +451,10 @@ pub struct VmRecord {
     /// VM name/ID.
     pub name: String,
 
+    /// Native scratch ownership identity for a supervised private machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_scratch: Option<NativeScratchIdentity>,
+
     /// Creation timestamp (seconds since Unix epoch).
     #[serde(deserialize_with = "deserialize_timestamp", default)]
     pub created_at: u64,
@@ -496,6 +502,10 @@ pub struct VmRecord {
     /// When guest disk writes must reach the host's disk.
     #[serde(default)]
     pub disk_durability: crate::data::resources::DiskDurability,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Disk format and copy-on-write policy selected at machine creation.
+    pub disk_profile: Option<crate::data::disk::DiskProfile>,
 
     /// Host disks attached beyond the managed storage and overlay disks
     /// (`--disk`). Persisted so every start re-attaches them in the same order.
@@ -1014,6 +1024,17 @@ pub struct VmRecord {
     pub runtime_managed: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Exact native allocation identity stored with a supervised scratch machine.
+pub struct NativeScratchIdentity {
+    /// Controller claim identifier.
+    pub scratch_id: String,
+    /// Monotonic native allocation incarnation for this machine name.
+    pub incarnation: String,
+    /// Digest of native-derived plan and allocation geometry.
+    pub plan_digest: String,
+}
+
 /// Deserialize `created_at` from either a legacy JSON string `"1705312345"` or
 /// the current integer `1705312345`. Old DB records stored it as a string.
 fn deserialize_timestamp<'de, D>(deserializer: D) -> std::result::Result<u64, D::Error>
@@ -1112,6 +1133,7 @@ impl VmRecord {
             database_identity: None,
             execution_identity: None,
             name,
+            native_scratch: None,
             created_at: crate::util::current_timestamp(),
             state: RecordState::Created,
             pause_reason: None,
@@ -1123,6 +1145,7 @@ impl VmRecord {
             mem,
             block_io: Default::default(),
             disk_durability: Default::default(),
+            disk_profile: None,
             disks: Vec::new(),
             cache_disk: None,
             disk_volumes: Vec::new(),
@@ -1234,6 +1257,7 @@ impl VmRecord {
             database_identity: None,
             execution_identity: None,
             name,
+            native_scratch: None,
             created_at: crate::util::current_timestamp(),
             state: RecordState::Created,
             pause_reason: None,
@@ -1245,6 +1269,7 @@ impl VmRecord {
             mem,
             block_io: Default::default(),
             disk_durability: Default::default(),
+            disk_profile: None,
             disks: Vec::new(),
             cache_disk: None,
             disk_volumes: Vec::new(),
@@ -2101,6 +2126,38 @@ mod tests {
         old.as_object_mut().unwrap().remove("allocated_ports");
         let old: VmRecord = serde_json::from_value(old).unwrap();
         assert!(old.allocated_ports.is_empty());
+    }
+
+    #[test]
+    fn rejected_claimed_update_does_not_mutate_the_config_cache() {
+        let work = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp");
+        std::fs::create_dir_all(&work).unwrap();
+        let directory = tempfile::tempdir_in(work).unwrap();
+        let db = crate::db::SmolvmDb::open_at(&directory.path().join("machines.db")).unwrap();
+        let identity = NativeScratchIdentity {
+            scratch_id: "123e4567-e89b-42d3-a456-426614174000".into(),
+            incarnation: "1".into(),
+            plan_digest: format!("sha256:{}", "a".repeat(64)),
+        };
+        let mut record = VmRecord::new("owned".into(), 1, 512, vec![], vec![], false);
+        record.native_scratch = Some(identity);
+        let token = crate::db::SmolvmDb::create_reservation_token();
+        assert!(db.reserve_vm_create("owned", &token).unwrap());
+        assert!(db.commit_reserved_vm("owned", &token, &record).unwrap());
+        let mut config = SmolvmConfig {
+            db,
+            version: 1,
+            default_cpus: DEFAULT_MICROVM_CPU_COUNT,
+            default_mem: default_microvm_memory_mib(),
+            default_dns: network::default_dns(),
+            #[cfg(target_os = "macos")]
+            storage_volume: String::new(),
+            vms: [("owned".to_owned(), record)].into(),
+        };
+
+        assert!(config.update_vm("owned", |record| record.cpus = 2).unwrap().is_err());
+        assert_eq!(config.get_vm("owned").unwrap().cpus, 1);
+        assert_eq!(config.db().get_vm("owned").unwrap().unwrap().cpus, 1);
     }
 
     /// UDP mappings live beside the TCP list, so a record without any reads

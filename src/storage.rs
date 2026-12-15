@@ -600,6 +600,41 @@ impl<K: DiskType> VmDisk<K> {
         }
     }
 
+    pub(crate) fn create_new_raw_at(path: &Path, size_gb: u64) -> Result<Self> {
+        if size_gb == 0 {
+            return Err(Error::config(
+                format!("validate {} size", K::NAME),
+                "disk size must be greater than 0 GiB",
+            ));
+        }
+        let size_bytes = size_gb.checked_mul(BYTES_PER_GIB).ok_or_else(|| {
+            Error::config(
+                format!("validate {} size", K::NAME),
+                "disk size exceeds the supported file extent",
+            )
+        })?;
+        disk_utils::create_sparse_disk::<K>(path, size_bytes)?;
+        let disk = Self {
+            path: path.to_path_buf(),
+            size_bytes,
+            format: DiskFormat::Raw,
+            _kind: PhantomData,
+        };
+        // Seed the fresh raw disk from the selected immutable template now, so
+        // first boot never depends on host formatting tools. The copy stays
+        // within the already-reserved disk extent and leaves a formatted
+        // marker, so start-time provisioning becomes a verified no-op. Without
+        // a selected template root the disk stays sparse and first start
+        // provisions it through the legacy path.
+        if std::env::var_os(smolvm_pack::assets::ENV_SMOLVM_TEMPLATE_ROOT).is_some() {
+            if let Err(error) = disk.ensure_formatted() {
+                let _ = std::fs::remove_file(path);
+                return Err(error);
+            }
+        }
+        Ok(disk)
+    }
+
     /// A handle to a disk that does not exist yet. Observational code paths
     /// (status, list, stop, reconnecting exec) open a machine's disks this way
     /// when the machine has never been started: the paths are known, nothing
@@ -662,7 +697,7 @@ impl<K: DiskType> VmDisk<K> {
             // size. A legacy/too-small template would make the overlay inherit an
             // undersized device, so degrade to the copy path rather than mutate
             // the shared template.
-            if Self::template_at_least(size_bytes) {
+            if Self::template_at_least(size_bytes)? {
                 let overlay_path = raw_path.with_extension(DiskFormat::Qcow2.extension());
                 match Self::create_overlay_from_template(&overlay_path, size_bytes) {
                     Ok(disk) => return Ok(disk),
@@ -682,11 +717,24 @@ impl<K: DiskType> VmDisk<K> {
     /// of virtual size (sized at install). Used to decide whether the fast qcow2
     /// overlay path is safe without ever mutating the shared template.
     #[cfg(target_os = "linux")]
-    fn template_at_least(size_bytes: u64) -> bool {
-        Self::template_path(size_bytes)
-            .and_then(|p| std::fs::metadata(p).ok())
-            .map(|m| m.len() >= size_bytes)
-            .unwrap_or(false)
+    fn template_at_least(size_bytes: u64) -> Result<bool> {
+        let Some(path) = Self::template_path(size_bytes)? else {
+            return Ok(false);
+        };
+        if std::env::var_os(smolvm_pack::assets::ENV_SMOLVM_TEMPLATE_ROOT).is_some() {
+            validate_selected_template_extent(&path, size_bytes)?;
+        }
+        Ok(std::fs::metadata(path).is_ok_and(|metadata| metadata.len() >= size_bytes))
+    }
+
+    pub(crate) fn validate_selected_template_for_size(size_bytes: u64) -> Result<()> {
+        if std::env::var_os(smolvm_pack::assets::ENV_SMOLVM_TEMPLATE_ROOT).is_none() {
+            return Ok(());
+        }
+        let template = Self::template_path(size_bytes)?.ok_or_else(|| {
+            Error::storage("resolve selected disk template", "selected template root has no disk template")
+        })?;
+        validate_selected_template_extent(&template, size_bytes)
     }
 
     /// Create a `.qcow2` CoW overlay backed by the read-only template instead of
@@ -701,7 +749,7 @@ impl<K: DiskType> VmDisk<K> {
     /// template's filesystem). Linux only; called only via [`Self::open_or_overlay_at`].
     #[cfg(target_os = "linux")]
     fn create_overlay_from_template(overlay_path: &Path, size_bytes: u64) -> Result<Self> {
-        let template = Self::template_path(size_bytes)
+        let template = Self::template_path(size_bytes)?
             .ok_or_else(|| Error::storage("overlay from template", "no disk template found"))?;
 
         // The template must already present the full virtual size (install-time
@@ -751,6 +799,16 @@ impl<K: DiskType> VmDisk<K> {
             return Ok(());
         }
 
+        let selected_template = if std::env::var_os(smolvm_pack::assets::ENV_SMOLVM_TEMPLATE_ROOT).is_some() {
+            let template = Self::template_path(self.size_bytes)?.ok_or_else(|| {
+                Error::storage("resolve selected disk template", "selected template root has no disk template")
+            })?;
+            validate_selected_template_extent(&template, self.size_bytes)?;
+            Some(template)
+        } else {
+            None
+        };
+
         if !self.needs_format() {
             tracing::debug!(
                 path = %self.path.display(),
@@ -760,7 +818,11 @@ impl<K: DiskType> VmDisk<K> {
             return Ok(());
         }
 
-        if let Some(template_path) = Self::template_path(self.size_bytes) {
+        let template_path = match selected_template {
+            Some(template) => Some(template),
+            None => Self::template_path(self.size_bytes)?,
+        };
+        if let Some(template_path) = template_path {
             disk_utils::copy_disk_from_template::<K>(&self.path, self.size_bytes, &template_path)?;
         } else {
             disk_utils::format_disk_with_mkfs::<K>(&self.path)?;
@@ -840,14 +902,14 @@ impl<K: DiskType> VmDisk<K> {
     /// the plain file or a `.zst` archive that is expanded to a sparse file on
     /// first use — releases ship the compressed form. Shared with the pack
     /// crate so both paths agree on where templates live and how they expand.
-    fn template_path(size_bytes: u64) -> Option<PathBuf> {
+    fn template_path(size_bytes: u64) -> Result<Option<PathBuf>> {
         let preferred = if size_bytes == K::DEFAULT_SIZE_GIB * BYTES_PER_GIB {
             K::DEFAULT_TEMPLATE_FILENAME
         } else {
             None
         };
-        let found =
-            smolvm_pack::assets::find_template_with_sibling(K::TEMPLATE_FILENAME, preferred);
+        let found = smolvm_pack::assets::find_template_with_sibling(K::TEMPLATE_FILENAME, preferred)
+            .map_err(|error| Error::storage("resolve disk template", error.to_string()))?;
         if let Some(path) = &found {
             tracing::debug!(
                 path = %path.display(),
@@ -855,13 +917,28 @@ impl<K: DiskType> VmDisk<K> {
                 "found disk template"
             );
         }
-        found
+        Ok(found)
     }
 
     /// Get the path to the format marker file for a disk.
     fn disk_marker_path(&self) -> PathBuf {
         self.path.with_extension("formatted")
     }
+}
+
+fn validate_selected_template_extent(path: &Path, maximum_bytes: u64) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| Error::storage("inspect selected disk template", error.to_string()))?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return Err(Error::storage("validate selected disk template", "template is not a regular file"));
+    }
+    if metadata.len() > maximum_bytes {
+        return Err(Error::storage(
+            "validate selected disk template",
+            format!("template extent {} exceeds planned raw disk extent {maximum_bytes}", metadata.len()),
+        ));
+    }
+    Ok(())
 }
 
 impl VmDisk<Storage> {
@@ -1309,6 +1386,50 @@ mod tests {
         let _ = std::fs::remove_dir(&temp_dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn private_raw_new_disk_creation_does_not_follow_a_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let victim = directory.path().join("victim.raw");
+        let disk = directory.path().join("storage.raw");
+        std::fs::write(&victim, b"preserve").unwrap();
+        std::os::unix::fs::symlink(&victim, &disk).unwrap();
+
+        assert!(StorageDisk::create_new_raw_at(&disk, 1).is_err());
+        assert_eq!(std::fs::read(victim).unwrap(), b"preserve");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_private_raw_disk_is_seeded_from_the_selected_template() {
+        let templates = tempfile::tempdir().unwrap();
+        let template = templates.path().join("storage-template.ext4");
+        let seed = b"template-filesystem-bytes";
+        std::fs::write(&template, seed).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let disk = directory.path().join("storage.raw");
+
+        let previous = std::env::var_os(smolvm_pack::assets::ENV_SMOLVM_TEMPLATE_ROOT);
+        let canonical_templates = std::fs::canonicalize(templates.path()).unwrap();
+        std::env::set_var(
+            smolvm_pack::assets::ENV_SMOLVM_TEMPLATE_ROOT,
+            &canonical_templates,
+        );
+        let created = StorageDisk::create_new_raw_at(&disk, 1);
+        match previous {
+            Some(value) => std::env::set_var(smolvm_pack::assets::ENV_SMOLVM_TEMPLATE_ROOT, value),
+            None => std::env::remove_var(smolvm_pack::assets::ENV_SMOLVM_TEMPLATE_ROOT),
+        }
+        let created = created.unwrap();
+
+        assert_eq!(created.size_bytes, BYTES_PER_GIB);
+        assert_eq!(std::fs::metadata(&disk).unwrap().len(), BYTES_PER_GIB);
+        let mut actual = vec![0; seed.len()];
+        std::io::Read::read_exact(&mut std::fs::File::open(&disk).unwrap(), &mut actual).unwrap();
+        assert_eq!(actual, seed);
+        assert!(!created.needs_format());
+    }
+
     #[test]
     fn test_default_paths_use_expected_filenames() {
         assert_eq!(
@@ -1382,6 +1503,18 @@ mod tests {
         let temp_dir = std::env::temp_dir().join("smolvm_test_overlay_zero");
         let disk_path = temp_dir.join("zero_overlay.raw");
         assert!(OverlayDisk::open_or_create_at(&disk_path, 0).is_err());
+    }
+
+    #[test]
+    fn selected_template_extent_cannot_exceed_the_planned_raw_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let template = directory.path().join("storage-template.ext4");
+        std::fs::File::create(&template).unwrap().set_len(2 * BYTES_PER_GIB).unwrap();
+        let disk = directory.path().join("storage.raw");
+        std::fs::File::create(&disk).unwrap().set_len(BYTES_PER_GIB).unwrap();
+
+        assert!(validate_selected_template_extent(&template, BYTES_PER_GIB).is_err());
+        assert_eq!(std::fs::metadata(disk).unwrap().len(), BYTES_PER_GIB);
     }
 
     #[test]

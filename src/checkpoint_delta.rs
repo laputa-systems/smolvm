@@ -15,6 +15,7 @@
 
 use crate::checkpoint_store as store;
 use crate::error::{Error, Result};
+use crate::portable_checkpoint::{CaptureBudgetPreflight, CaptureOptions};
 use std::path::{Path, PathBuf};
 
 /// The node's checkpoint store.
@@ -69,15 +70,17 @@ pub struct IncrementalCapture {
 /// even when a base is held, so a caller can bound how long a chain of deltas
 /// a restore must import; the capture still lands in the store and the next
 /// one can be a delta of it.
-pub fn capture(
+pub(crate) fn capture(
     name: &str,
     artifact: &Path,
     force_full: bool,
+    options: &CaptureOptions,
+    preflight: CaptureBudgetPreflight,
     release_source: impl FnOnce(),
 ) -> Result<IncrementalCapture> {
+    let capture_budget = preflight.budget.clone();
     let store = node_store();
     let published = published_dir(&store);
-    std::fs::create_dir_all(&published).map_err(io("create checkpoint store"))?;
     // The checkpoint this capture deltas against stays while it is read. The
     // caller holds the machine's lifecycle lock, so the head cannot move.
     let head = crate::db::SmolvmDb::open()
@@ -97,8 +100,13 @@ pub fn capture(
         .unwrap_or_default();
     let output = published.join(format!("{name}-{nanos}.checkpoint"));
     let started = std::time::Instant::now();
-    let result =
-        crate::portable_checkpoint::capture_to_store(name, &output, &store, release_source)?;
+    let result = crate::portable_checkpoint::capture_to_store(
+        name,
+        &output,
+        options,
+        preflight,
+        release_source,
+    )?;
     let store_elapsed = started.elapsed();
     let manifest = store::read_manifest(&output).map_err(io("read stored checkpoint"))?;
     let lineage = manifest
@@ -111,19 +119,25 @@ pub fn capture(
         _ => None,
     };
     let started = std::time::Instant::now();
-    // Published unsynced: the caller syncs it off the request with
-    // `checkpoint_durability::begin` before anything relies on it across a crash.
-    let export =
-        store::export_chunked_deferred_sync(&output, base.as_deref(), artifact, |manifest| {
-            if let Some(checkpoint) = manifest.checkpoint.as_mut() {
-                checkpoint.version = if checkpoint.base.is_some() {
-                    crate::portable_checkpoint::DELTA_FORMAT_VERSION
-                } else {
-                    crate::portable_checkpoint::HISTORY_FORMAT_VERSION
-                };
-            }
-        })
-        .map_err(io("export checkpoint"))?;
+    // The caller syncs the published export asynchronously before relying on it across a crash.
+    let set_version = |manifest: &mut smolvm_pack::format::PackManifest| {
+        if let Some(checkpoint) = manifest.checkpoint.as_mut() {
+            checkpoint.version = if checkpoint.base.is_some() {
+                crate::portable_checkpoint::DELTA_FORMAT_VERSION
+            } else {
+                crate::portable_checkpoint::HISTORY_FORMAT_VERSION
+            };
+        }
+    };
+    let export = match capture_budget.as_ref() {
+        Some(budget) => store::export_chunked_deferred_sync_with_capture_budget(
+            &output, base.as_deref(), artifact, budget, set_version,
+        ),
+        None => store::export_chunked_deferred_sync(
+            &output, base.as_deref(), artifact, set_version,
+        ),
+    }
+    .map_err(io("export checkpoint"))?;
     let export_elapsed = started.elapsed();
     tracing::info!(
         machine = name,

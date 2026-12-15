@@ -863,7 +863,7 @@ mod imp {
         small_gb: Option<u64>,
         on_download: fn(),
     ) -> Result<EnsuredSeed> {
-        let template = storage_template();
+        let template = storage_template()?;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1118,7 +1118,7 @@ mod imp {
             return Ok(false);
         }
         let expected = (|| -> Result<PathBuf> {
-            let template = storage_template();
+            let template = storage_template()?;
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -1423,10 +1423,12 @@ mod imp {
 
     /// The storage template a machine's disk starts from, if the host has one.
     /// Its identity is part of the seed key.
-    fn storage_template() -> Option<PathBuf> {
-        smolvm_pack::assets::find_existing_template("storage-template.ext4")?
-            .canonicalize()
-            .ok()
+    fn storage_template() -> Result<Option<PathBuf>> {
+        let template = smolvm_pack::assets::find_existing_template("storage-template.ext4")
+            .map_err(|error| Error::config("image seed template", error.to_string()))?;
+        template
+            .map(|path| path.canonicalize().map_err(|error| Error::config("image seed template", error.to_string())))
+            .transpose()
     }
 
     /// A seed's file name: `storage.qcow2` over the template, `storage.raw` as a

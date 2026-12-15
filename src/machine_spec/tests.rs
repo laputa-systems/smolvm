@@ -42,6 +42,7 @@ fn checkpoint_manifest() -> PackManifest {
     });
     checkpoint.workload = Some(CheckpointWorkload {
         image: PACKED_IMAGE.into(),
+        packed_image_on_storage: true,
         user: None,
         overlay_owner: "captured".into(),
         restart_policy: "never".into(),

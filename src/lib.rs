@@ -69,6 +69,8 @@ pub mod artifact_cache;
 pub mod attach;
 pub mod config;
 pub mod credentials;
+#[allow(missing_docs)]
+pub mod execution_lease;
 // The shared CUDA daemon manages unix-domain sockets, flock, and detached
 // process groups — all POSIX. GPU acceleration is unavailable on Windows anyway,
 // so the module (and its callers in cuda_host) are unix-only.
@@ -122,6 +124,7 @@ pub mod machine_spec;
 pub mod mighty_volume;
 pub mod network;
 pub(crate) mod nofollow;
+mod native_scratch;
 /// Shared from-VM pack export used by every `pack create --from-vm` front-end.
 pub mod pack_export;
 pub mod pack_seed;
