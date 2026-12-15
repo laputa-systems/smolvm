@@ -429,7 +429,7 @@ fn transfer_admission_blocks_resume_recovery_before_it_changes_saved_state() {
     );
     for error in [
         runtime
-            .pause_machine_with_operation("saved", "retry")
+            .pause_machine_with_operation("saved", "retry", std::num::NonZeroU64::new(1024))
             .unwrap_err(),
         runtime.start_machine("saved").unwrap_err(),
         runtime.connect_or_start_machine("saved").unwrap_err(),

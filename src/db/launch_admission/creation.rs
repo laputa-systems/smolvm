@@ -17,20 +17,36 @@ struct CreationOwner {
     token: String,
     owner: ProcessIdentity,
     data_dir: PathBuf,
-    prepared: parking_lot::Mutex<bool>,
+    directory: parking_lot::Mutex<DirectoryState>,
     committed: AtomicBool,
+}
+
+enum DirectoryState {
+    Pending,
+    Prepared,
+    PrivateRaw,
 }
 
 impl VmCreationLease {
     /// Reserve a new machine before preparing any name-derived state.
     pub fn reserve(db: SmolvmDb, name: &str) -> Result<Self> {
+        let lease = Self::reserve_name(db, name)?;
+        lease.prepare_directory()?;
+        Ok(lease)
+    }
+
+    pub(crate) fn reserve_private_raw(db: SmolvmDb, name: &str) -> Result<Self> {
+        let lease = Self::reserve_name(db, name)?;
+        *lease.0.directory.lock() = DirectoryState::PrivateRaw;
+        Ok(lease)
+    }
+
+    fn reserve_name(db: SmolvmDb, name: &str) -> Result<Self> {
         let token = SmolvmDb::create_reservation_token();
         if !db.reserve_vm_create(name, &token)? {
             return Err(conflict("machine already exists or is being created"));
         }
-        let lease = Self::from_reserved(db, name, token)?;
-        lease.prepare_directory()?;
-        Ok(lease)
+        Self::from_reserved(db, name, token)
     }
 
     pub(crate) fn from_reserved(db: SmolvmDb, name: &str, token: String) -> Result<Self> {
@@ -41,7 +57,7 @@ impl VmCreationLease {
             token,
             owner: ProcessIdentity::current()?,
             data_dir,
-            prepared: parking_lot::Mutex::new(false),
+            directory: parking_lot::Mutex::new(DirectoryState::Pending),
             committed: AtomicBool::new(false),
         }));
         Ok(lease)
@@ -50,12 +66,15 @@ impl VmCreationLease {
     /// Run once in the creator's blocking worker. Adopting ownership itself
     /// does not delete a potentially large abandoned import on an async reactor.
     pub(crate) fn prepare_directory(&self) -> Result<()> {
-        let mut prepared = self.0.prepared.lock();
-        if !*prepared {
-            self.0.cleanup_files()?;
-            crate::agent::ensure_vm_dir_at(&self.0.data_dir, self.name())?;
-            *prepared = true;
+        let mut directory = self.0.directory.lock();
+        match *directory {
+            DirectoryState::PrivateRaw => return Err(conflict("private raw creation owns its directory")),
+            DirectoryState::Prepared => return Ok(()),
+            DirectoryState::Pending => {}
         }
+        self.0.cleanup_files()?;
+        crate::agent::ensure_vm_dir_at(&self.0.data_dir, self.name())?;
+        *directory = DirectoryState::Prepared;
         Ok(())
     }
 
@@ -145,8 +164,10 @@ impl Drop for CreationOwner {
             tracing::warn!(name = %self.name, %error, "preserving files after loss of creation ownership");
             return;
         }
-        if let Err(error) = self.cleanup_files() {
-            tracing::warn!(name = %self.name, %error, "could not clean unfinished creation data");
+        if !matches!(self.directory.get_mut(), DirectoryState::PrivateRaw) {
+            if let Err(error) = self.cleanup_files() {
+                tracing::warn!(name = %self.name, %error, "could not clean unfinished creation data");
+            }
         }
         if let Err(error) = self
             .db

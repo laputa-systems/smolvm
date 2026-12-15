@@ -5588,7 +5588,7 @@ fn install_credential_ca(
         ));
     }
     let staged = partial.join("credential-ca.json");
-    copy_verified(&extracted.join(CREDENTIAL_CA_ASSET), &staged, asset, false)?;
+    copy_verified(&extracted.join(CREDENTIAL_CA_ASSET), &staged, asset, PayloadCopy::Immutable)?;
     let document = zeroize::Zeroizing::new(
         std::fs::read_to_string(&staged)
             .map_err(|e| Error::agent("read checkpoint credential CA", e.to_string()))?,
@@ -8107,11 +8107,17 @@ fn validate_disk_manifest(disks: &[CheckpointDisk], cache: bool) -> Result<()> {
     Ok(())
 }
 
+enum PayloadCopy {
+    Immutable,
+    Private,
+    Ram,
+}
+
 fn copy_verified(
     source: &Path,
     destination: &Path,
     asset: &CheckpointAsset,
-    writable: bool,
+    mode: PayloadCopy,
 ) -> Result<()> {
     let metadata = std::fs::symlink_metadata(source)
         .map_err(|error| Error::agent("inspect checkpoint payload", error.to_string()))?;
@@ -8122,13 +8128,13 @@ fn copy_verified(
         ));
     }
     if asset.sha256.is_empty() {
-        if !writable {
+        if !matches!(mode, PayloadCopy::Ram) {
             return Err(Error::agent(
                 "verify checkpoint payload",
                 format!("{} is missing its SHA-256 digest", source.display()),
             ));
         }
-    } else if writable {
+    } else if matches!(mode, PayloadCopy::Ram) {
         // The RAM image is sparse and as long as the manifest says, so a
         // digest over it reads every hole: hours for a file of kilobytes.
         // Captures leave it empty and rely on the container, as for disks.
@@ -8158,7 +8164,7 @@ fn copy_verified(
         }
     }
 
-    if writable || cfg!(target_os = "linux") {
+    if !matches!(mode, PayloadCopy::Immutable) || cfg!(target_os = "linux") {
         // Restored guest RAM is mapped writable and becomes backing for future
         // forks. It must never alias the immutable extraction cache. Prefer a
         // filesystem reflink so even a multi-GiB sparse image stays cheap; the
@@ -8704,7 +8710,7 @@ pub(crate) fn install_private_raw(
                 &extracted.join(expected),
                 &partial.join(filename),
                 asset,
-                true,
+                if expected == "checkpoint/memory.bin" { PayloadCopy::Ram } else { PayloadCopy::Private },
             )?;
         }
         if let Some(asset) = &checkpoint.credential_ca {
@@ -8974,7 +8980,7 @@ fn install_with_input(
                 &extracted.join(expected),
                 &partial.join(filename),
                 asset,
-                expected == "checkpoint/memory.bin",
+                if expected == "checkpoint/memory.bin" { PayloadCopy::Ram } else { PayloadCopy::Immutable },
             )?;
             tracing::info!(
                 asset = expected,
@@ -11433,17 +11439,27 @@ mod tests {
             Some(smolvm_pack::assets::agent_rootfs_digest(&booted).unwrap());
         record.agent_rootfs_path = Some(booted.clone());
 
+        let options = CaptureOptions {
+            prepared_cache_budget_bytes: None,
+            capture_budget_bytes: None,
+            host_mounts: false,
+            store_dir: None,
+            staging_dir: None,
+            lib_dir: None,
+            rootfs_dir: None,
+            source_resume: SourceResume::BeforePackaging,
+        };
         // An upgrade need not retain the previous bundle at the default path:
         // its immutable extraction remains the source of this live userland.
         assert_eq!(
-            checkpoint_rootfs_dir(&CaptureOptions::default(), &record).unwrap(),
+            checkpoint_rootfs_dir(&options, &record).unwrap(),
             booted
         );
 
         // A recorded path alone is not authority to pack different userland.
         std::fs::write(&agent, b"replacement agent with different bytes and size").unwrap();
         assert_ne!(
-            checkpoint_rootfs_dir(&CaptureOptions::default(), &record).ok(),
+            checkpoint_rootfs_dir(&options, &record).ok(),
             Some(booted)
         );
     }
@@ -11730,20 +11746,22 @@ mod tests {
 
     #[test]
     fn install_verifies_and_consumes_checkpoint() {
+        use std::io::Read;
         let (extracted, metadata) = installable_checkpoint();
         let source = extracted.path().join(ASSET_DIR);
         let machine = tempfile::tempdir().unwrap();
         install(extracted.path(), machine.path(), &metadata, None).unwrap();
         assert!(metadata.memory.sha256.is_empty());
         assert!(pending_dir(machine.path()).is_some());
-        assert_eq!(
-            std::fs::read(machine.path().join("storage.raw")).unwrap(),
-            b"storage-disk"
-        );
-        assert_eq!(
-            std::fs::read(machine.path().join("overlay.raw")).unwrap(),
-            b"overlay-disk"
-        );
+        let check_disk = |name: &str, expected: &[u8]| {
+            let mut disk = std::fs::File::open(machine.path().join(name)).unwrap();
+            assert_eq!(disk.metadata().unwrap().len(), crate::data::consts::BYTES_PER_GIB);
+            let mut actual = vec![0; expected.len()];
+            disk.read_exact(&mut actual).unwrap();
+            assert_eq!(actual, expected);
+        };
+        check_disk("storage.raw", b"storage-disk");
+        check_disk("overlay.raw", b"overlay-disk");
         assert!(machine.path().join("storage.formatted").is_file());
         assert!(machine.path().join("overlay.formatted").is_file());
         // A base this host cannot share stays a private writable copy: no
@@ -11791,10 +11809,7 @@ mod tests {
             machine.path().join(RETAINED_MEMORY_BACKING).exists(),
             cfg!(target_os = "macos")
         );
-        assert_eq!(
-            std::fs::read(machine.path().join("storage.raw")).unwrap(),
-            b"storage-disk"
-        );
+        check_disk("storage.raw", b"storage-disk");
 
         let mut remote = metadata.clone();
         let mut source_record = VmRecord::new(
@@ -11934,6 +11949,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(exact_budget.used(), exact_total);
+        std::fs::write(exact_machine.path().join(INSTALLED_DIR).join("checkpoint.bin"), b"other").unwrap();
+        assert_eq!(std::fs::read(exact_extract.path().join(ASSET_DIR).join("checkpoint.bin")).unwrap(), b"state");
         for (path, expected) in [
             (exact_machine.path().join("storage.raw"), b"storage-disk".as_slice()),
             (exact_machine.path().join("overlay.raw"), b"overlay-disk".as_slice()),
@@ -12024,8 +12041,8 @@ mod tests {
         let asset = describe_asset(&source, "checkpoint/checkpoint.bin").unwrap();
         let first = dir.path().join("first");
         let second = dir.path().join("second");
-        copy_verified(&source, &first, &asset, false).unwrap();
-        copy_verified(&source, &second, &asset, false).unwrap();
+        copy_verified(&source, &first, &asset, PayloadCopy::Immutable).unwrap();
+        copy_verified(&source, &second, &asset, PayloadCopy::Immutable).unwrap();
         assert_ne!(
             std::fs::metadata(&source).unwrap().ino(),
             std::fs::metadata(&first).unwrap().ino()
@@ -12283,7 +12300,7 @@ mod tests {
             sha256: String::new(),
         };
 
-        let error = copy_verified(source.path(), &destination, &asset, false)
+        let error = copy_verified(source.path(), &destination, &asset, PayloadCopy::Immutable)
             .unwrap_err()
             .to_string();
         assert!(error.contains("missing its SHA-256 digest"), "{error}");
@@ -13514,7 +13531,7 @@ mod tests {
             sha256: "0".repeat(64),
         };
         let started = std::time::Instant::now();
-        let error = copy_verified(&source, &dir.path().join("out"), &asset, true)
+        let error = copy_verified(&source, &dir.path().join("out"), &asset, PayloadCopy::Ram)
             .unwrap_err()
             .to_string();
         assert!(error.contains("container-level integrity"), "{error}");

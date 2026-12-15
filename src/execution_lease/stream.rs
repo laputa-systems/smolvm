@@ -36,9 +36,6 @@ impl RequiredAdmission {
 pub(crate) struct AgentStream { inner: UdsStream, required: Option<Arc<RequiredAdmission>> }
 
 impl AgentStream {
-    pub(crate) fn connect_timeout(path: impl AsRef<Path>, timeout: Duration) -> io::Result<Self> {
-        Ok(Self { inner: UdsStream::connect_timeout(path, timeout)?, required: None })
-    }
     pub(crate) fn required_connect(path: &Path, session: [u8; 16]) -> io::Result<Self> {
         let control = path.parent().ok_or_else(|| io::Error::other("missing VM directory"))?.join("control.sock");
         let required = Arc::new(RequiredAdmission { control, session });

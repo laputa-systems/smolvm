@@ -7724,6 +7724,8 @@ impl CreateCmd {
             ));
         }
         let (reservation, scratch_allocation) = match &scratch_create {
+            None if record.disk_profile == Some(smolvm::data::disk::DiskProfile::PrivateRawV1) =>
+                (vm_common::CreateVmReservation::reserve_private_raw(&name)?, None),
             None => (vm_common::CreateVmReservation::reserve(&name)?, None),
             Some(scratch) => {
                 if !vm_common::native_scratch_start_record_valid(&record, false)
@@ -7762,12 +7764,11 @@ impl CreateCmd {
                     source_digest: scratch.source_digest.as_deref(),
                 };
                 let lock = crate::native_scratch::acquire_create_lock(&name)?;
-                let token = smolvm::db::SmolvmDb::create_reservation_token();
-                let reservation = vm_common::CreateVmReservation::reserve_with_token(&name, token.clone())?;
+                let reservation = vm_common::CreateVmReservation::reserve_private_raw(&name)?;
                 let allocation = crate::native_scratch::create_allocation(
                     input,
                     identity.clone(),
-                    token,
+                    reservation.lease.token().to_owned(),
                     lock,
                 )?;
                 record.native_scratch = Some(identity);
@@ -7778,9 +7779,10 @@ impl CreateCmd {
         // finds its volumes.
         #[cfg(unix)]
         if !volume_mounts.is_empty() {
-            let dir = reservation.lease.prepare_data_dir()?;
+            let dir = smolvm::agent::vm_data_dir(reservation.lease.name());
             smolvm::mighty_volume::record_mounts(&dir, &volume_mounts)?;
         }
+        let mut created_private_raw_dir = None;
         if record.disk_profile == Some(smolvm::data::disk::DiskProfile::PrivateRawV1) {
             if let Some(identity) = &record.native_scratch {
                 AgentManager::for_claimed_private_raw_vm(
@@ -7790,14 +7792,18 @@ impl CreateCmd {
                     identity,
                 )?;
             } else {
-                AgentManager::for_new_private_raw_vm(
+                let (_, owned) = AgentManager::for_new_private_raw_vm(
                     &reservation.lease,
                     record.storage_gb,
                     record.overlay_gb,
                 )?;
+                created_private_raw_dir = Some(owned);
             }
         }
         reservation.commit(&record)?;
+        if let Some(owned) = created_private_raw_dir {
+            owned.retain();
+        }
         if let Some(allocation) = scratch_allocation {
             allocation.retain();
         }
@@ -8345,25 +8351,21 @@ impl CreateCmd {
                 source_digest: source_digest.as_deref(),
             };
             let lock = smolvm::native_scratch::acquire_create_lock(&name_for_layers)?;
-            let token = smolvm::db::SmolvmDb::create_reservation_token();
-            let reservation = vm_common::CreateVmReservation::reserve_with_token(&name_for_layers, token.clone())?;
+            let reservation = vm_common::CreateVmReservation::reserve_private_raw(&name_for_layers)?;
             scratch_allocation = Some(smolvm::native_scratch::create_allocation(
                 input,
                 identity.clone(),
-                token,
+                reservation.lease.token().to_owned(),
                 lock,
             )?);
             record.native_scratch = Some(identity.clone());
             reservation
+        } else if record.disk_profile == Some(smolvm::data::disk::DiskProfile::PrivateRawV1) {
+            vm_common::CreateVmReservation::reserve_private_raw(&name_for_layers)?
         } else {
             vm_common::CreateVmReservation::reserve(&name_for_layers)?
         };
         let mut created_private_raw_dir = None;
-        // A failed create removes only directories it claimed: a pre-existing
-        // data dir belongs to an earlier incarnation and is left for explicit
-        // cleanup instead of being swept away with this attempt's staging.
-        let data_dir_pre_existing =
-            std::fs::symlink_metadata(smolvm::agent::vm_data_dir(&name_for_layers)).is_ok();
 
         // Create the machine data dir while the DB reservation is held, then
         // extract before publishing the VM row. Other processes either see the
@@ -8378,11 +8380,13 @@ impl CreateCmd {
                         identity,
                     )?
                 } else {
-                    AgentManager::for_new_private_raw_vm(
+                    let (manager, owned) = AgentManager::for_new_private_raw_vm(
                         &reservation.lease,
                         record.storage_gb,
                         record.overlay_gb,
-                    )?
+                    )?;
+                    created_private_raw_dir = Some(owned);
+                    manager
                 }
             } else {
                 AgentManager::for_vm_creation(

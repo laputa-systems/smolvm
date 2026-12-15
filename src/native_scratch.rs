@@ -1879,7 +1879,7 @@ mod tests {
     impl PrivateDirectories {
         fn new() -> Self {
             let guard = ENVIRONMENT.lock().unwrap();
-            let work = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp");
+            let work = Path::new(env!("CARGO_MANIFEST_DIR")).join(".work/tmp");
             fs::create_dir_all(&work).unwrap();
             let root = tempfile::tempdir_in(work).unwrap();
             let cache = root.path().join("cache");

@@ -2951,19 +2951,19 @@ impl AgentManager {
     }
 
     pub(crate) fn for_new_private_raw_vm(
-        name: impl Into<String>,
+        creation: &crate::db::VmCreationLease,
         storage_gb: Option<u64>,
         overlay_gb: Option<u64>,
     ) -> Result<(Self, CreatedPrivateRawDataDir)> {
         crate::data::disk::DiskProfile::private_raw_geometry(storage_gb, overlay_gb)
             .map_err(|reason| Error::config("validate private raw geometry", reason))?;
         let (manager, owned_dir) = Self::open_disks(
-            name,
+            creation.name(),
             DiskAccess::PrivateRawNew {
                 storage_gib: storage_gb,
                 overlay_gib: overlay_gb,
             },
-            None,
+            Some(creation),
             None,
             None,
             None,
@@ -2977,18 +2977,18 @@ impl AgentManager {
     }
 
     pub(crate) fn for_claimed_private_raw_vm(
-        name: impl Into<String>,
+        creation: &crate::db::VmCreationLease,
         storage_gib: Option<u64>,
         overlay_gib: Option<u64>,
         identity: &crate::config::NativeScratchIdentity,
     ) -> Result<Self> {
         crate::data::disk::DiskProfile::private_raw_geometry(storage_gib, overlay_gib)
             .map_err(|reason| Error::config("validate private raw geometry", reason))?;
-        let name = name.into();
-        let path = vm_data_dir(&name);
-        crate::native_scratch::validate_allocation(&name, identity)?;
+        let name = creation.name();
+        let path = vm_data_dir(name);
+        crate::native_scratch::validate_allocation(name, identity)?;
         let owned = CreatedPrivateRawDataDir::new(path.clone())?;
-        ensure_vm_dir_at(&path, &name)
+        ensure_vm_dir_at(&path, name)
             .map_err(|error| Error::agent("bind claimed private raw machine path", error.to_string()))?;
         let (manager, mut owned_dir) = Self::open_disks(
             name,
@@ -2996,7 +2996,7 @@ impl AgentManager {
                 storage_gib,
                 overlay_gib,
             },
-            None,
+            Some(creation),
             None,
             Some(owned),
             Some(identity),
@@ -3055,13 +3055,13 @@ impl AgentManager {
         claimed_identity: Option<&crate::config::NativeScratchIdentity>,
     ) -> Result<(Self, Option<CreatedPrivateRawDataDir>)> {
         let name = name.into();
+        let _scratch_access = validate_native_scratch_open(&name, claimed_identity)?;
         let db = crate::db::SmolvmDb::open()?;
         let review = match review {
             Some(review) => review,
             None => crate::db::launch_admission::LaunchReview::capture(&db, Some(&name))?,
         };
         review.check_name(Some(&name))?;
-        let _scratch_access = validate_native_scratch_open(&name, claimed_identity)?;
         review.validate(&db)?;
 
         let prepares_disks = matches!(

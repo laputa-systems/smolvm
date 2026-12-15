@@ -4680,7 +4680,6 @@ async fn start_machine_transaction(
     let cuda_fork_pool_size = record.cuda_fork_pool_size;
     let cuda_vram_limit_mib = record.cuda_vram_limit_mib;
     let restore_record = record.clone();
-    let launch_record = record.clone();
     let forkable = query.forkable || query.fork_pool_size.is_some() || record.forkable_on_start();
     // A fresh registry-image machine starts on a shared seed of its image (see
     // `image_seed`), authorized with the caller's registry credentials.

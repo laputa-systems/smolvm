@@ -46,6 +46,30 @@ fn record(name: &str) -> VmRecord {
 }
 
 #[test]
+fn private_raw_reservation_leaves_directory_ownership_to_the_disk_claim() {
+    fn here() {}
+    let Some(_root) = isolated(std::any::type_name_of_val(&here)) else {
+        return;
+    };
+    let db = SmolvmDb::open().unwrap();
+    let name = "private-raw";
+    let dir = crate::agent::vm_data_dir(name);
+    let first = VmCreationLease::reserve_private_raw(db.clone(), name).unwrap();
+    assert!(!dir.exists());
+    assert!(first.prepare_directory().is_err());
+    assert!(VmCreationLease::reserve_private_raw(db.clone(), name).is_err());
+    drop(first);
+
+    crate::agent::ensure_vm_dir(name).unwrap();
+    fs::write(dir.join("keep"), b"previous incarnation").unwrap();
+    let second = VmCreationLease::reserve_private_raw(db.clone(), name).unwrap();
+    assert!(crate::agent::AgentManager::for_new_private_raw_vm(&second, Some(1), Some(1)).is_err());
+    drop(second);
+    assert_eq!(fs::read(dir.join("keep")).unwrap(), b"previous incarnation");
+    assert!(VmCreationLease::reserve_private_raw(db, name).is_ok());
+}
+
+#[test]
 fn creation_publication_returns_the_original_incarnation() {
     fn here() {}
     let Some(_root) = isolated(std::any::type_name_of_val(&here)) else {

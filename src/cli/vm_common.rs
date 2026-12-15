@@ -246,12 +246,12 @@ fn check_exec_recovery(
             ));
         }
         RecordState::Unreachable
-            if record.state == RecordState::Running
+            if can_reconcile_guest_probe_state(record)
                 && !smolvm::agent::state_probe::is_frozen_fork_base(name, record) =>
         {
             // Only persist this observation for the same, still-active execution.
             let _ = db.update_vm_for_record(record, |current| {
-                if current.state != RecordState::Running
+                if !can_reconcile_guest_probe_state(current)
                     || current.pid != record.pid
                     || current.pid_start_time != record.pid_start_time
                     || current.paused_checkpoint.is_some()
@@ -807,9 +807,9 @@ impl CreateVmReservation {
         })
     }
 
-    pub(crate) fn reserve_with_token(name: &str, token: String) -> smolvm::Result<Self> {
+    pub(crate) fn reserve_private_raw(name: &str) -> smolvm::Result<Self> {
         Ok(Self {
-            lease: smolvm::db::VmCreationLease::reserve_with_token(SmolvmDb::open()?, name, token)?,
+            lease: smolvm::db::VmCreationLease::reserve_private_raw(SmolvmDb::open()?, name)?,
         })
     }
 

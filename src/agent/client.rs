@@ -7331,16 +7331,22 @@ mod interactive_input_tests {
         let (client_stream, guest_stream) = UdsStream::pair().unwrap();
         let guest = FakeGuest::spawn(guest_stream.into_raw());
         let (input, receiver) = interactive_input(8).unwrap();
+        let (output, ready) = mpsc::channel();
         let session = std::thread::spawn(move || {
             AgentClient::from_stream(client_stream).vm_exec_interactive_io(
-                vec!["cat".to_string()],
+                vec!["sh".into(), "-c".into(), "printf ready; exec cat".into()],
                 Vec::new(),
                 None,
                 false,
                 receiver,
-                |_| {},
+                move |frame| {
+                    if matches!(frame, InteractiveOutput::Stdout(_)) {
+                        let _ = output.send(());
+                    }
+                },
             )
         });
+        ready.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         drop(input);
         assert_eq!(session.join().unwrap().unwrap(), DISCONNECT_EXIT_CODE);
         guest.finish();
