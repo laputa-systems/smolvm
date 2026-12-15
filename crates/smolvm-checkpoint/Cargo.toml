@@ -9,6 +9,7 @@ readme = "README.md"
 
 [dependencies]
 smolvm-pack = { path = "../smolvm-pack", version = "1.16.2" }
+smolvm-protocol = { path = "../smolvm-protocol", version = "1.6.1" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hex = "0.4"

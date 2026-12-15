@@ -41,7 +41,7 @@ impl<'a> CheckpointStream<'a> {
         if &header[..8] != b"SMOLCKS1"
             || state_len == 0
             || layout_len == 0
-            || state_len > 16 * 1024 * 1024
+            || state_len > 64 * 1024 * 1024
             || layout_len > 1024 * 1024
         {
             return Err(invalid());

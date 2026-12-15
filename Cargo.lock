@@ -4276,6 +4276,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "smolvm-pack",
+ "smolvm-protocol",
  "smolvm-tar",
  "tempfile",
  "tracing",
@@ -4381,6 +4382,9 @@ version = "1.40.12"
 dependencies = [
  "flate2",
  "libc",
+ "serde_json",
+ "sha2 0.10.9",
+ "smolvm-protocol",
  "smolvm-tar",
  "tempfile",
  "tracing",

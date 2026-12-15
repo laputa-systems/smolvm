@@ -70,6 +70,7 @@ pub fn helper_requested() -> bool {
 ///   "not requested".
 pub fn run_helper() -> i32 {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(2).map(String::as_str) == Some("read-strict") { return strict_helper(&args); }
     // argv: [bin, "ns-file", "mount-cache-all", path, major, minor] — runs in the
     // caller's namespace and enters each other one through a child.
     if args.get(2).map(String::as_str) == Some("mount-cache-all") {
@@ -1592,5 +1593,61 @@ mod guest_ns_tests {
             parse_ok_reply("garbage").unwrap_err(),
             "ns-file helper failed"
         );
+    }
+}
+
+fn strict_helper(args: &[String]) -> i32 {
+    use smolvm_protocol::{AgentResponse, StrictFileReadFailure, StrictFileReadOutcome, StrictFileReadSpec};
+    let operation = || -> std::io::Result<()> {
+        let spec = StrictFileReadSpec {
+            root: args.get(4).cloned().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?,
+            path: args.get(5).cloned().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?,
+            max_bytes: args.get(6).and_then(|value| value.parse().ok()).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?,
+        };
+        let pid: u32 = args.get(3).and_then(|value| value.parse().ok()).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        let namespace_root = std::fs::File::open(format!("/proc/{pid}/root"))?;
+        enter_mount_namespace(pid).map_err(std::io::Error::other)?;
+        let mut output = std::io::stdout().lock();
+        let outcome = crate::strict_read::read_from(&namespace_root, &spec, |chunk| {
+            crate::strict_read::write_response(&mut output, &AgentResponse::DataChunk { data: chunk.to_vec(), done: false })
+        })?;
+        crate::strict_read::write_response(&mut output, &AgentResponse::StrictFileRead { outcome })
+    };
+    match operation() {
+        Ok(()) => 0,
+        Err(_) => {
+            let response = AgentResponse::StrictFileRead { outcome: StrictFileReadOutcome::Rejected { reason: StrictFileReadFailure::Io } };
+            if crate::strict_read::write_response(&mut std::io::stdout().lock(), &response).is_ok() { 0 } else { 1 }
+        }
+    }
+}
+
+impl ContainerNs {
+    pub(crate) fn strict_read(&self, spec: &smolvm_protocol::StrictFileReadSpec, mut chunk: impl FnMut(&[u8]) -> std::io::Result<()>) -> std::io::Result<smolvm_protocol::StrictFileReadOutcome> {
+        use smolvm_protocol::AgentResponse;
+        let mut child = Command::new(AGENT_BINARY).args(["ns-file", "read-strict", &self.pid.to_string(), &spec.root, &spec.path, &spec.max_bytes.to_string()]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        let result = (|| {
+            let mut input = child.stdout.take().ok_or_else(|| std::io::Error::other("missing strict-read stdout"))?;
+            let mut total = 0_u64;
+            loop {
+                let mut header = [0; 4]; input.read_exact(&mut header)?;
+                let length = u32::from_be_bytes(header) as usize;
+                if length > 128 * 1024 { return Err(std::io::Error::other("oversized strict-read helper frame")); }
+                let mut bytes = vec![0; length]; input.read_exact(&mut bytes)?;
+                match serde_json::from_slice::<AgentResponse>(&bytes)? {
+                    AgentResponse::DataChunk { data, done: false } if data.len() <= 64 * 1024 && data.len() as u64 <= spec.max_bytes - total => { total += data.len() as u64; chunk(&data)?; }
+                    AgentResponse::StrictFileRead { outcome } => {
+                        if !child.wait()?.success() { return Err(std::io::Error::other("strict-read helper failed")); }
+                        return Ok(outcome);
+                    }
+                    _ => return Err(std::io::Error::other("unexpected strict-read helper frame")),
+                }
+            }
+        })();
+        if result.is_err() {
+            if let Err(error) = child.kill() { tracing::debug!(%error, "strict-read helper already stopped or kill failed"); }
+            if let Err(error) = child.wait() { tracing::warn!(%error, "failed to reap strict-read helper"); }
+        }
+        result
     }
 }

@@ -10,6 +10,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::assets::{crc32_file_range, crc32_reader_range, AssetCollector};
+use crate::capture_budget::{BudgetWriter, CaptureBudget};
 use crate::format::{PackFooter, PackManifest, FOOTER_SIZE, SIDECAR_EXTENSION};
 use crate::Result;
 
@@ -240,6 +241,7 @@ pub struct Packer {
     asset_collector: Option<AssetCollector>,
     direct_artifact_io: bool,
     defer_artifact_sync: bool,
+    capture_budget: CaptureBudget,
 }
 
 /// Error type for try_pack_embedded_macho (internal).
@@ -260,7 +262,14 @@ impl Packer {
             asset_collector: None,
             direct_artifact_io: false,
             defer_artifact_sync: false,
+            capture_budget: CaptureBudget::new(std::num::NonZeroU64::new(u64::MAX).unwrap()),
         }
+    }
+
+    /// Account the temporary artifact and its published name against one capture.
+    pub fn with_capture_budget(mut self, capture_budget: CaptureBudget) -> Self {
+        self.capture_budget = capture_budget;
+        self
     }
 
     /// Prefer bounded direct writes for bulk artifacts on Linux; other hosts
@@ -445,10 +454,13 @@ impl Packer {
         let temp = tempfile::NamedTempFile::new_in(parent)?;
         let temp_path = temp.into_temp_path();
         let artifact = ChecksummedWriter::new(DigestWriter {
-            inner: crate::artifact_writer::ArtifactWriter::create(
-                &temp_path,
-                self.direct_artifact_io,
-            )?,
+            inner: BudgetWriter::new(
+                crate::artifact_writer::ArtifactWriter::create(
+                    &temp_path,
+                    self.direct_artifact_io,
+                )?,
+                self.capture_budget.clone(),
+            ),
             sha256: compute_digest.then(DigestWorker::spawn).transpose()?,
             digest_error: None,
         });
@@ -482,11 +494,12 @@ impl Packer {
         };
         artifact.write_all(&footer.to_bytes())?;
         artifact.flush()?;
-        let file = artifact.inner.finish()?;
+        let file = artifact.inner.into_inner().finish()?;
         if !self.defer_artifact_sync {
             file.sync_all()?;
         }
         let digest = artifact.sha256.map(DigestWorker::finish).transpose()?;
+        self.capture_budget.reserve(file.metadata()?.len())?;
 
         publish_artifact(temp_path, output, |parent| {
             #[cfg(unix)]
@@ -877,14 +890,17 @@ pub fn read_footer_from_file(file: &mut File) -> Result<PackFooter> {
 
 /// Read manifest from a sidecar file.
 pub fn read_manifest_from_sidecar(sidecar_path: impl AsRef<Path>) -> Result<PackManifest> {
-    let footer = read_footer_from_sidecar(sidecar_path.as_ref())?;
-
     let mut file = File::open(sidecar_path.as_ref())?;
-    file.seek(SeekFrom::Start(footer.manifest_offset))?;
+    let footer = read_footer_from_file(&mut file)?;
+    read_manifest_from_file(&mut file, &footer)
+}
 
+/// Read the existing manifest codec through the same descriptor used for verification.
+pub fn read_manifest_from_file(file: &mut File, footer: &PackFooter) -> Result<PackManifest> {
+    validate_footer_bounds(footer, file.metadata()?.len())?;
+    file.seek(SeekFrom::Start(footer.manifest_offset))?;
     let mut manifest_bytes = vec![0u8; footer.manifest_size as usize];
     file.read_exact(&mut manifest_bytes)?;
-
     PackManifest::from_json(&manifest_bytes)
 }
 
@@ -1079,6 +1095,33 @@ pub fn extract_assets(packed_path: impl AsRef<Path>, output_dir: impl AsRef<Path
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn artifact_pack_budget_failure_does_not_publish_partial_output() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let staging = temp_dir.path().join("staging");
+        fs::create_dir_all(staging.join("checkpoint")).unwrap();
+        fs::write(staging.join("checkpoint/memory.bin"), b"guest memory").unwrap();
+        let output = temp_dir.path().join("saved.smolcheckpoint");
+        let manifest = PackManifest::new(
+            "vm://saved".into(),
+            "none".into(),
+            "linux/arm64".into(),
+            "linux/arm64".into(),
+        );
+        let budget = crate::capture_budget::CaptureBudget::new(
+            std::num::NonZeroU64::new(1).unwrap(),
+        );
+        let error = Packer::new(manifest)
+            .with_asset_collector(AssetCollector::new(staging).unwrap())
+            .with_capture_budget(budget.clone())
+            .pack_artifact(&output)
+            .unwrap_err();
+
+        assert!(error.to_string().contains("budget"), "{error}");
+        assert!(!output.exists());
+        assert!(budget.used() <= 1);
+    }
 
     #[test]
     fn artifact_parent_accepts_bare_names_and_creates_nested_directories() {

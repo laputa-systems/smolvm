@@ -18,6 +18,9 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod byte_budget;
+pub use byte_budget::ByteBudget;
+
 /// One S3-compatible bucket to mount inside the workload container.
 ///
 /// Structured rather than a shell command: the agent mounts it natively, so
@@ -67,6 +70,8 @@ pub mod egress_rule;
 pub mod forkpoint;
 pub mod guest_env;
 pub mod host_pattern;
+/// Versioned request and receipt values for bounded OCI image initialization.
+pub mod image_init;
 pub mod image_ref;
 pub mod interactive_control;
 pub mod intercept;
@@ -82,6 +87,7 @@ pub mod workload_target;
 pub use credentials::{CredentialBinding, CredentialPolicy};
 pub use egress_rule::{EgressRule, FlowTransport, PortRange, RuleAction};
 pub use image_ref::{image_repo, normalize_image_ref};
+pub use image_init::{ImageInitializeOptions, ImageInitializeReceipt, IMAGE_IMPORT_CAPABILITY, NATIVE_GUEST_ARCHITECTURE, NATIVE_GUEST_PLATFORM};
 pub use intercept::InterceptEndpoint;
 pub use secrets::{SecretRef, SecretSourceKind};
 pub use workload_target::{WorkloadTarget, WORKLOAD_TARGET_CAPABILITY};
@@ -608,6 +614,22 @@ pub const PUSHED_CREDENTIAL_TRUST_CAPABILITY: &str = "pushed-credential-trust-v1
 /// system counter runs at another rate, so a checkpoint may move between
 /// such hosts.
 pub const COUNTER_RATE_FOLLOW_CAPABILITY: &str = "counter-rate-follow-v1";
+/// Guest returns a typed timeout outcome for buffered required-session execution.
+pub const EXECUTION_RESULT_V2_CAPABILITY: &str = "smolvm-execution-result-v2";
+
+/// Terminal outcome of a buffered command with typed execution result support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExecutionOutcome {
+    /// The guest process exited with this authored exit status.
+    GuestExit {
+        /// Process exit status, including a possible value of 124.
+        #[serde(rename = "exitCode")]
+        exit_code: i32,
+    },
+    /// The guest execution watchdog killed the process after its deadline.
+    TimedOut,
+}
 
 /// Managed writable disk, never an arbitrary guest path.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -653,6 +675,11 @@ pub enum AgentRequest {
         overlay_id: String,
         /// A currently listening TCP port belonging to that workload.
         port: u16,
+    },
+    /// Return a typed terminal result for one buffered command request.
+    ExecutionResultV2 {
+        /// The command request must be a non-interactive `VmExec` or `Run`.
+        request: Box<AgentRequest>,
     },
     /// Offline trailing CPUs after the host verifies runtime shrink support.
     OfflineCpus {
@@ -809,6 +836,9 @@ pub enum AgentRequest {
     /// compressed reports a footprint several times the bytes it actually
     /// occupies. Only the guest's allocator knows what the machine is using.
     MemoryStatus,
+
+    /// Report cumulative guest CPU time from `/proc/stat`.
+    CpuStatus,
 
     /// Report the guest's pressure stall information: the share of time
     /// tasks spent waiting for CPU, memory and IO, from
@@ -1113,6 +1143,13 @@ pub enum AgentRequest {
         target: Option<WorkloadTarget>,
     },
 
+    /// Begin a bounded OCI image import; the following FileWriteChunk frames
+    /// carry the exact archive bytes declared in `options`.
+    ImageInitializeBegin {
+        /// Sealed archive identity and the cumulative activation byte cap.
+        options: ImageInitializeOptions,
+    },
+
     /// Begin a streamed directory upload using tar data in [`Self::FileWriteChunk`].
     /// The archive is bounded by [`FILE_TRANSFER_MAX_TOTAL`] and staged until
     /// the final chunk, then merged into exactly `path`. Aborting before the
@@ -1137,6 +1174,14 @@ pub enum AgentRequest {
         /// True on the final chunk, committing the file or extracting the
         /// directory. False on intermediate chunks.
         done: bool,
+    },
+
+    /// Read only a bounded regular file beneath a no-symlink workspace root.
+    ReadFileStrict {
+        /// Validated workspace root, relative name and byte budget.
+        spec: StrictFileReadSpec,
+        /// Explicit workload filesystem; no inference or compatibility fallback.
+        target: WorkloadTarget,
     },
 
     /// Read a file from the VM.
@@ -1624,6 +1669,9 @@ impl AgentRequest {
             AgentRequest::RefreshCredentialTrust => "RefreshCredentialTrust".into(),
             AgentRequest::SetCredentialTrust { .. } => "SetCredentialTrust".into(),
             AgentRequest::Ping => "Ping".into(),
+            AgentRequest::ExecutionResultV2 { request } => {
+                format!("ExecutionResultV2 {{ request: {} }}", request.log_summary())
+            }
             AgentRequest::FsNotify { events } => format!("FsNotify {{ count: {} }}", events.len()),
             AgentRequest::Pull { image, .. } => format!("Pull {{ image: {image} }}"),
             AgentRequest::Query { image, .. } => format!("Query {{ image: {image} }}"),
@@ -1635,6 +1683,7 @@ impl AgentRequest {
             AgentRequest::FormatStorage => "FormatStorage".into(),
             AgentRequest::StorageStatus => "StorageStatus".into(),
             AgentRequest::MemoryStatus => "MemoryStatus".into(),
+            AgentRequest::CpuStatus => "CpuStatus".into(),
             AgentRequest::PressureStatus => "PressureStatus".into(),
             AgentRequest::NetworkTest { .. } => "NetworkTest".into(),
             AgentRequest::WatchListeners => "WatchListeners".into(),
@@ -1662,9 +1711,11 @@ impl AgentRequest {
             AgentRequest::FileWrite { .. } => "FileWrite".into(),
             AgentRequest::FileWriteBegin { .. } => "FileWriteBegin".into(),
             AgentRequest::DirectoryWriteBegin { .. } => "DirectoryWriteBegin".into(),
+            AgentRequest::ImageInitializeBegin { .. } => "ImageInitializeBegin".into(),
             AgentRequest::FileWriteChunk { .. } => "FileWriteChunk".into(),
             AgentRequest::FileRead { .. } => "FileRead".into(),
             AgentRequest::StatPath { .. } => "StatPath".into(),
+            AgentRequest::ReadFileStrict { .. } => "ReadFileStrict".into(),
             AgentRequest::ListDirectory { .. } => "ListDirectory".into(),
             AgentRequest::ArchiveDirectory { .. } => "ArchiveDirectory".into(),
             // Pod requests: spec/process JSON may carry env secrets — emit ids only.
@@ -1791,6 +1842,24 @@ pub enum AgentResponse {
         data: Option<serde_json::Value>,
     },
 
+    /// A durable OCI import finished inside the bare guest.
+    ImageInitialized {
+        /// Verified image identity and bounded expansion accounting.
+        receipt: ImageInitializeReceipt,
+    },
+
+    /// Buffered execution returned an authored exit or a deadline outcome.
+    ExecutionCompleted {
+        /// Structural terminal result; never inferred from text or exit status.
+        outcome: ExecutionOutcome,
+        /// Standard output (may be truncated).
+        #[serde(with = "base64_bytes")]
+        stdout: Vec<u8>,
+        /// Standard error (may be truncated).
+        #[serde(with = "base64_bytes")]
+        stderr: Vec<u8>,
+    },
+
     /// Pong response to ping.
     Pong {
         /// Protocol version.
@@ -1894,6 +1963,12 @@ pub enum AgentResponse {
         oom_kills: u64,
     },
 
+    /// Terminal outcome for the explicit strict regular-file read operation.
+    StrictFileRead {
+        /// Typed terminal outcome; file chunks alone never establish success.
+        outcome: StrictFileReadOutcome,
+    },
+
     /// Streaming binary-data chunk.
     ///
     /// Used by every streaming download direction: the agent sends
@@ -1912,6 +1987,72 @@ pub enum AgentResponse {
         data: Vec<u8>,
         /// True on the final chunk of the stream.
         done: bool,
+    },
+}
+
+/// Maximum strict guest read budget. Larger files are not exported.
+pub const STRICT_FILE_READ_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// One workspace-relative bounded read, separate from unrestricted FileRead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StrictFileReadSpec {
+    /// Canonical absolute workspace root in the selected workload filesystem.
+    pub root: String,
+    /// Canonical nonempty relative file path beneath that root.
+    pub path: String,
+    /// Per-request hard byte ceiling, at most STRICT_FILE_READ_MAX_BYTES.
+    pub max_bytes: u64,
+}
+
+impl StrictFileReadSpec {
+    /// Reject noncanonical paths and budgets before filesystem effects.
+    pub fn validate(&self) -> Result<(), StrictFileReadFailure> {
+        let canonical = |value: &str| !value.is_empty() && !value.contains('\0')
+            && value.split('/').all(|part| !part.is_empty() && part != "." && part != "..");
+        if !self.root.starts_with('/') || (self.root != "/" && !canonical(&self.root[1..]))
+            || self.path.starts_with('/') || !canonical(&self.path) {
+            return Err(StrictFileReadFailure::UnsafePath);
+        }
+        if self.max_bytes == 0 || self.max_bytes > STRICT_FILE_READ_MAX_BYTES { return Err(StrictFileReadFailure::TooLarge); }
+        Ok(())
+    }
+}
+
+/// Closed strict-read rejection classes, never diagnostic-string classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StrictFileReadFailure {
+    /// Traversal, symlink, magic-link or beneath-resolution violation.
+    UnsafePath,
+    /// The opened inode is not a regular file.
+    NotRegular,
+    /// Requested budget or observed file exceeds the permitted byte ceiling.
+    TooLarge,
+    /// Filesystem or namespace I/O failed, or same-fd metadata changed.
+    Io,
+}
+
+/// A terminal strict-read result. File data precedes File as bounded native chunks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum StrictFileReadOutcome {
+    #[serde(rename_all = "camelCase")]
+    /// Completed same-fd read with stable practical metadata checks.
+    File {
+        /// Actual file payload bytes preceding this terminal result.
+        byte_length: u64,
+        /// SHA-256 of those payload bytes, prefixed with sha256:.
+        sha256: String,
+        /// Guest permissions masked to 0777; never applied to the host output.
+        mode: u32,
+    },
+    /// The kernel reported ENOENT while resolving the selected root or file.
+    Missing,
+    /// The guest refused the read; no completed file may be published.
+    Rejected {
+        /// Closed refusal reason independent of diagnostic text.
+        reason: StrictFileReadFailure,
     },
 }
 
@@ -2172,6 +2313,15 @@ pub struct PressureStatus {
     pub memory: PressureStall,
     /// Time tasks waited for block IO.
     pub io: PressureStall,
+}
+
+/// The guest's cumulative CPU time, from the aggregate line of `/proc/stat`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CpuStatus {
+    /// Nanoseconds of user, nice, system, interrupt and soft-interrupt time
+    /// summed over all CPUs. Idle, I/O wait and steal time are excluded.
+    pub busy_ns: u64,
 }
 
 /// Storage status information.
@@ -2661,6 +2811,34 @@ mod tests {
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("prepare_overlay"));
+    }
+
+    #[test]
+    fn typed_execution_result_has_a_closed_nested_request_and_outcome() {
+        let request = AgentRequest::ExecutionResultV2 {
+            request: Box::new(AgentRequest::VmExec {
+                command: vec!["/bin/sh".into(), "-c".into(), "exit 124".into()],
+                env: Vec::new(),
+                workdir: None,
+                timeout_ms: None,
+                interactive: false,
+                tty: false,
+                background: false,
+                stdin_data: None,
+            }),
+        };
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(wire["method"], "execution_result_v2");
+        assert_eq!(wire["request"]["method"], "vm_exec");
+        assert_eq!(wire["request"]["timeout_ms"], serde_json::Value::Null);
+        let parsed = serde_json::from_value::<AgentRequest>(wire.clone()).unwrap();
+        assert!(matches!(parsed, AgentRequest::ExecutionResultV2 { .. }));
+        assert_eq!(parsed.log_summary(), "ExecutionResultV2 { request: VmExec }");
+
+        let guest_exit = serde_json::to_value(ExecutionOutcome::GuestExit { exit_code: 124 }).unwrap();
+        let timeout = serde_json::to_value(ExecutionOutcome::TimedOut).unwrap();
+        assert_eq!(guest_exit, serde_json::json!({"kind":"guest_exit","exitCode":124}));
+        assert_eq!(timeout, serde_json::json!({"kind":"timed_out"}));
     }
 
     #[test]

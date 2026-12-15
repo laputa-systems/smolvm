@@ -9,8 +9,12 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::capture_budget::{BudgetWriter, CaptureBudget};
 use crate::format::{AssetEntry, AssetInventory, LayerEntry};
 use crate::{PackError, Result};
+
+/// Name of the environment variable that selects an exclusive disk-template directory.
+pub const ENV_SMOLVM_TEMPLATE_ROOT: &str = "SMOLVM_TEMPLATE_ROOT";
 
 #[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug)]
@@ -588,9 +592,10 @@ fn publish_agent_rootfs_tar(built: &Path, cached: &Path) {
     }
 }
 
-/// Find a pre-formatted disk template by filename.
+/// Resolve a pre-formatted disk template by filename.
 ///
-/// Searches in order:
+/// `SMOLVM_TEMPLATE_ROOT` selects an exclusive root and requires a plain file.
+/// Without it, searches in order:
 /// 1. Directories registered with [`add_template_root`] (an embedder's bundle)
 /// 2. `~/.smolvm/{filename}` (installed location)
 /// 3. Next to the current executable (development)
@@ -599,12 +604,16 @@ fn publish_agent_rootfs_tar(built: &Path, cached: &Path) {
 /// are expanded on demand by [`materialize_template`]. Releases
 /// ship only the compressed form; the plain file is still honored so existing
 /// installs and development trees keep working untouched.
-pub fn find_existing_template(filename: &str) -> Option<PathBuf> {
+pub fn find_existing_template(filename: &str) -> Result<Option<PathBuf>> {
     find_template_with_sibling(filename, None)
 }
 
 /// Prefer an optional pre-sized sibling in the same distribution as the selected template.
-pub fn find_template_with_sibling(filename: &str, preferred: Option<&str>) -> Option<PathBuf> {
+pub fn find_template_with_sibling(filename: &str, preferred: Option<&str>) -> Result<Option<PathBuf>> {
+    if let Some(root) = std::env::var_os(ENV_SMOLVM_TEMPLATE_ROOT) {
+        return selected_template(&PathBuf::from(root), filename).map(Some);
+    }
+
     let mut roots: Vec<PathBuf> = TEMPLATE_ROOTS
         .lock()
         .map(|roots| roots.clone())
@@ -618,7 +627,7 @@ pub fn find_template_with_sibling(filename: &str, preferred: Option<&str>) -> Op
         }
     }
 
-    resolve_template(&roots, filename, preferred)
+    Ok(resolve_template(&roots, filename, preferred))
 }
 
 fn resolve_template(roots: &[PathBuf], filename: &str, preferred: Option<&str>) -> Option<PathBuf> {
@@ -652,6 +661,30 @@ fn resolve_template(roots: &[PathBuf], filename: &str, preferred: Option<&str>) 
         }
     }
     None
+}
+
+fn selected_template(root: &Path, filename: &str) -> Result<PathBuf> {
+    let path = Path::new(filename);
+    if path.components().count() != 1 || path.file_name() != Some(std::ffi::OsStr::new(filename)) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "selected template name must be one path component").into());
+    }
+    if !root.is_absolute() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "SMOLVM_TEMPLATE_ROOT must be absolute").into());
+    }
+    let root_metadata = fs::symlink_metadata(root)?;
+    if root_metadata.file_type().is_symlink() || !root_metadata.file_type().is_dir() || fs::canonicalize(root)? != root {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "SMOLVM_TEMPLATE_ROOT must be a canonical real directory").into());
+    }
+    let template = root.join(filename);
+    let metadata = fs::symlink_metadata(&template)?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "selected template must be a regular file").into());
+    }
+    let canonical = fs::canonicalize(&template)?;
+    if canonical.parent() != Some(root) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "selected template escaped SMOLVM_TEMPLATE_ROOT").into());
+    }
+    Ok(canonical)
 }
 
 /// Directories searched for templates before the default locations.
@@ -826,6 +859,7 @@ pub struct AssetCollector {
     patched_files: Vec<PatchedFile>,
     /// Names under the staging tree's `objects/`, in the order to pack them.
     object_order: Vec<String>,
+    capture_budget: CaptureBudget,
 }
 
 impl AssetCollector {
@@ -852,6 +886,7 @@ impl AssetCollector {
             link_host_assets: false,
             patched_files: Vec::new(),
             object_order: Vec::new(),
+            capture_budget: CaptureBudget::new(std::num::NonZeroU64::new(u64::MAX).unwrap()),
         })
     }
 
@@ -860,6 +895,12 @@ impl AssetCollector {
     /// first, so a restore reading the file as it arrives can start early.
     pub fn set_object_order(&mut self, order: Vec<String>) {
         self.object_order = order;
+    }
+
+    /// Account staged files against one capture's cumulative byte allowance.
+    pub fn with_capture_budget(mut self, capture_budget: CaptureBudget) -> Self {
+        self.capture_budget = capture_budget;
+        self
     }
 
     /// Pack `file` under `checkpoint/`, after the staged checkpoint files.
@@ -897,12 +938,17 @@ impl AssetCollector {
     /// Stage `src` at `dst`: a hard link when enabled and possible, else a copy.
     /// Like the copy, the link is to the file a symlink names.
     fn stage_host_file(&self, src: &Path, dst: &Path) -> Result<()> {
-        if self.link_host_assets
-            && fs::canonicalize(src).is_ok_and(|file| fs::hard_link(file, dst).is_ok())
-        {
-            return Ok(());
+        let mut source = File::open(src)?;
+        let source_metadata = source.metadata()?;
+        if self.link_host_assets {
+            if let Ok(file) = fs::canonicalize(src) {
+                self.capture_budget.reserve(source_metadata.len())?;
+                if fs::hard_link(file, dst).is_ok() {
+                    return Ok(());
+                }
+            }
         }
-        fs::copy(src, dst)?;
+        copy_open_file_with_capture_budget(&mut source, dst, &self.capture_budget)?;
         Ok(())
     }
 
@@ -971,7 +1017,7 @@ impl AssetCollector {
                 let src = lib_dir.join(name);
                 if src.exists() {
                     let dst = self.staging_dir.join("lib").join(name);
-                    fs::copy(&src, &dst)?;
+                    self.stage_host_file(&src, &dst)?;
                     let metadata = fs::metadata(&dst)?;
                     self.inventory.libraries.push(AssetEntry {
                         path: format!("lib/{}", name),
@@ -992,7 +1038,7 @@ impl AssetCollector {
                 let src = lib_dir.join(name);
                 if src.exists() {
                     let dst = self.staging_dir.join("lib").join(name);
-                    fs::copy(&src, &dst)?;
+                    self.stage_host_file(&src, &dst)?;
                     let metadata = fs::metadata(&dst)?;
                     self.inventory.libraries.push(AssetEntry {
                         path: format!("lib/{}", name),
@@ -1003,7 +1049,7 @@ impl AssetCollector {
             let server_src = lib_dir.join("virgl_render_server");
             if server_src.exists() {
                 let server_dst = self.staging_dir.join("lib").join("virgl_render_server");
-                fs::copy(&server_src, &server_dst)?;
+                self.stage_host_file(&server_src, &server_dst)?;
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(&server_dst, fs::Permissions::from_mode(0o755))?;
                 let metadata = fs::metadata(&server_dst)?;
@@ -1032,19 +1078,28 @@ impl AssetCollector {
         } else {
             None
         };
-        if cached
-            .as_ref()
-            .is_some_and(|cached| fs::hard_link(cached, &tar_path).is_ok())
-        {
-            let metadata = fs::metadata(&tar_path)?;
-            self.inventory.agent_rootfs = AssetEntry {
-                path: "agent-rootfs.tar".to_string(),
-                size: metadata.len(),
-            };
-            return Ok(());
+        if let Some(cached) = cached.as_ref() {
+            match fs::metadata(cached) {
+                Ok(metadata) => {
+                    self.capture_budget.reserve(metadata.len())?;
+                    if fs::hard_link(cached, &tar_path).is_ok() {
+                        let metadata = fs::metadata(&tar_path)?;
+                        self.inventory.agent_rootfs = AssetEntry {
+                            path: "agent-rootfs.tar".to_string(),
+                            size: metadata.len(),
+                        };
+                        return Ok(());
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
         }
         let tar_file = File::create(&tar_path)?;
-        let mut tar_builder = tar::Builder::new(BufWriter::new(tar_file));
+        let mut tar_builder = tar::Builder::new(BufWriter::new(BudgetWriter::new(
+            tar_file,
+            self.capture_budget.clone(),
+        )));
 
         // Don't follow symlinks - preserve them as-is
         tar_builder.follow_symlinks(false);
@@ -1088,6 +1143,7 @@ impl AssetCollector {
             .map_err(|e| PackError::Tar(e.to_string()))?
             .into_inner()
             .map_err(|e| PackError::Io(e.into_error()))?;
+        let tar_file = tar_file.into_inner();
         if let Some(cached) = &cached {
             // Later packs trust the cached tar as complete.
             tar_file.sync_all()?;
@@ -1110,6 +1166,7 @@ impl AssetCollector {
         let path = format!("layers/{}", filename);
 
         let dst = self.staging_dir.join(&path);
+        self.capture_budget.reserve(layer_data.len() as u64)?;
         fs::write(&dst, layer_data)?;
 
         self.inventory.layers.push(LayerEntry {
@@ -1164,7 +1221,7 @@ impl AssetCollector {
         let path = format!("layers/{}", filename);
 
         let dst = self.staging_dir.join(&path);
-        fs::copy(layer_path, &dst)?;
+        copy_with_capture_budget(layer_path, &dst, &self.capture_budget)?;
 
         let metadata = fs::metadata(&dst)?;
         self.inventory.layers.push(LayerEntry {
@@ -1198,7 +1255,8 @@ impl AssetCollector {
 
         // Try to copy from an existing pre-formatted template first.
         // This avoids requiring e2fsprogs on the build machine.
-        if let Some(existing) = find_existing_template("storage-template.ext4") {
+        if let Some(existing) = find_existing_template("storage-template.ext4")? {
+            self.capture_budget.reserve(fs::metadata(&existing)?.len())?;
             // Hole-preserving copy: the shipped storage-template.ext4 is a large
             // (multi-GiB) sparse file, and a plain fs::copy densifies it into its
             // full logical size of zeros on some Linux filesystems/mounts —
@@ -1219,7 +1277,7 @@ impl AssetCollector {
 
         // No pre-formatted template found — create one with mkfs.ext4.
 
-        // Create sparse file
+        self.capture_budget.reserve(TEMPLATE_SIZE)?;
         let mut file = File::create(&template_path)?;
         // On Windows/NTFS, File::create makes a dense file; seeking past the end
         // and writing a tail byte would allocate every intermediate block.
@@ -1331,6 +1389,7 @@ impl AssetCollector {
 
         const OVERLAY_NAME: &str = "overlay.raw";
         let dst = self.staging_dir.join(OVERLAY_NAME);
+        self.capture_budget.reserve(fs::metadata(path)?.len())?;
 
         let (logical_size, truncated_size) = sparse_copy_overlay(path, &dst)?;
 
@@ -1360,6 +1419,7 @@ impl AssetCollector {
 
         const STORAGE_NAME: &str = "storage.ext4";
         let dst = self.staging_dir.join(STORAGE_NAME);
+        self.capture_budget.reserve(fs::metadata(path)?.len())?;
         let (logical_size, truncated_size) = sparse_copy_overlay(path, &dst)?;
         self.inventory.storage_template = Some(AssetEntry {
             path: STORAGE_NAME.to_string(),
@@ -1384,10 +1444,12 @@ impl AssetCollector {
         }
         let rel = format!("layers/{}/{}", WORKSPACE_SEED_DIR, WORKSPACE_SEED_FILE);
         let dst = self.staging_dir.join(&rel);
+        self.capture_budget.reserve(fs::metadata(tar)?.len())?;
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::rename(tar, &dst).or_else(|_| std::fs::copy(tar, &dst).map(|_| ()))?;
+        std::fs::rename(tar, &dst)
+            .or_else(|_| copy_with_capture_budget(tar, &dst, &self.capture_budget).map(|_| ()))?;
         let size = std::fs::metadata(&dst)?.len();
         self.inventory.workspace_seed = Some(AssetEntry { path: rel, size });
         Ok(())
@@ -1573,6 +1635,33 @@ fn append_objects_in_order<W: Write>(
             .map_err(tar)?;
     }
     Ok(())
+}
+
+fn copy_with_capture_budget(
+    source: &Path,
+    destination: &Path,
+    capture_budget: &CaptureBudget,
+) -> std::io::Result<u64> {
+    let mut source = File::open(source)?;
+    copy_open_file_with_capture_budget(&mut source, destination, capture_budget)
+}
+
+fn copy_open_file_with_capture_budget(
+    source: &mut File,
+    destination: &Path,
+    capture_budget: &CaptureBudget,
+) -> std::io::Result<u64> {
+    let permissions = source.metadata()?.permissions();
+    let mut destination = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    let copied = std::io::copy(
+        source,
+        &mut BudgetWriter::new(&mut destination, capture_budget.clone()),
+    )?;
+    destination.set_permissions(permissions)?;
+    Ok(copied)
 }
 
 /// The data ranges of `file`, `len` bytes long, as `(offset, length)`.
@@ -2151,6 +2240,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn asset_copy_rejects_over_budget_before_writing_and_accepts_exact_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let destination = directory.path().join("destination");
+        std::fs::write(&source, b"123456").unwrap();
+
+        let short = CaptureBudget::new(std::num::NonZeroU64::new(5).unwrap());
+        assert_eq!(
+            copy_with_capture_budget(&source, &destination, &short)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::StorageFull
+        );
+        assert_eq!(std::fs::metadata(&destination).unwrap().len(), 0);
+        assert_eq!(short.used(), 0);
+        std::fs::remove_file(&destination).unwrap();
+
+        let exact = CaptureBudget::new(std::num::NonZeroU64::new(6).unwrap());
+        assert_eq!(
+            copy_with_capture_budget(&source, &destination, &exact).unwrap(),
+            6
+        );
+        assert_eq!(std::fs::read(&destination).unwrap(), b"123456");
+        assert_eq!(exact.used(), 6);
+    }
+
     // An embedder's registered directory is searched first, so an SDK that
     // ships templates beside its assets gets them without touching ~/.smolvm.
     #[test]
@@ -2158,10 +2274,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let name = "registered-root-test-template.ext4";
         std::fs::write(dir.path().join(name), b"template").unwrap();
-        assert_eq!(find_existing_template(name), None);
+        assert_eq!(find_existing_template(name).unwrap(), None);
         add_template_root(dir.path().to_path_buf());
         add_template_root(dir.path().to_path_buf());
-        assert_eq!(find_existing_template(name), Some(dir.path().join(name)));
+        assert_eq!(find_existing_template(name).unwrap(), Some(dir.path().join(name)));
     }
 
     #[test]
@@ -2519,6 +2635,28 @@ mod tests {
             !names.iter().any(|n| n.contains(".smolvm-ready")),
             "readiness marker leaked into the pack: {names:?}"
         );
+    }
+
+    #[test]
+    fn linked_rootfs_cache_miss_builds_the_tar() {
+        let temp = tempfile::tempdir().unwrap();
+        let rootfs = temp.path().join("rootfs");
+        fs::create_dir_all(rootfs.join("bin")).unwrap();
+        fs::write(rootfs.join("bin/init"), b"agent").unwrap();
+
+        let staging = temp.path().join("staging");
+        let mut collector = AssetCollector::new(staging.clone())
+            .unwrap()
+            .with_linked_host_assets();
+        collector.collect_agent_rootfs(&rootfs).unwrap();
+
+        let mut archive = tar::Archive::new(File::open(staging.join("agent-rootfs.tar")).unwrap());
+        let names: Vec<String> = archive
+            .entries()
+            .unwrap()
+            .map(|entry| entry.unwrap().path().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().any(|name| name.ends_with("bin/init")));
     }
 
     #[test]
@@ -3119,7 +3257,7 @@ mod template_expand_tests {
         let data = template_bytes();
         compress_to(&zst, &data);
 
-        let found = find_existing_template(&name);
+        let found = find_existing_template(&name).unwrap();
 
         let cleanup = || {
             let _ = fs::remove_file(&zst);

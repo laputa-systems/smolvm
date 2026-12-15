@@ -11,6 +11,7 @@
 mod artifact_writer;
 pub mod assets;
 mod beneath;
+pub mod capture_budget;
 pub mod checkpoint_stream;
 pub mod detect;
 pub mod extract;

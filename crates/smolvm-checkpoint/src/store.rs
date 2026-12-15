@@ -4,6 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 use smolvm_pack::format::PackManifest;
+use smolvm_pack::capture_budget::CaptureBudget;
+use smolvm_protocol::ByteBudget;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -175,6 +177,7 @@ pub struct Writer {
     cache: std::path::PathBuf,
     objects: std::path::PathBuf,
     pool: Pool,
+    capture_budget: Option<CaptureBudget>,
     /// Running byte accounting for this writer.
     pub stats: WriteStats,
     /// New objects written but not yet durable, published by [`Self::finish`].
@@ -209,8 +212,30 @@ impl Writer {
         directory: &Path,
         options: WriteOptions,
     ) -> io::Result<Self> {
+        Self::new_with_optional_capture_budget(cache, directory, options, None)
+    }
+
+    /// Open a capture whose new store objects and indexes share one finite byte allowance.
+    pub fn new_with_options_and_capture_budget(
+        cache: &Path,
+        directory: &Path,
+        options: WriteOptions,
+        capture_budget: CaptureBudget,
+    ) -> io::Result<Self> {
+        Self::new_with_optional_capture_budget(cache, directory, options, Some(capture_budget))
+    }
+
+    fn new_with_optional_capture_budget(
+        cache: &Path,
+        directory: &Path,
+        options: WriteOptions,
+        capture_budget: Option<CaptureBudget>,
+    ) -> io::Result<Self> {
         fs::create_dir_all(cache)?;
         let lock = cache_lock(cache, false)?;
+        if let Some(budget) = &capture_budget {
+            budget.reserve(CAPTURE_MAGIC.len() as u64)?;
+        }
         let mut marker = File::options()
             .write(true)
             .create_new(true)
@@ -231,12 +256,19 @@ impl Writer {
                 ));
             }
         }
-        let pool = Pool::start_with_options(&cache, &objects, options)?;
+        let pool = Pool::start_with_budget_options(
+            &cache,
+            &objects,
+            process_worker_budget(),
+            options,
+            capture_budget.clone(),
+        )?;
         Ok(Self {
             _lock: lock,
             cache,
             objects,
             pool,
+            capture_budget,
             stats: WriteStats::default(),
             pending: Vec::new(),
         })
@@ -658,11 +690,15 @@ impl Writer {
         // to run one at a time.
         self.pool.shutdown();
         self.publish_pending()?;
+        let index_bytes = serde_json::to_vec(&index)?;
+        if let Some(budget) = &self.capture_budget {
+            budget.reserve(index_bytes.len() as u64)?;
+        }
         let mut file = File::options()
             .write(true)
             .create_new(true)
             .open(directory.join(INDEX))?;
-        file.write_all(&serde_json::to_vec(&index)?)?;
+        file.write_all(&index_bytes)?;
         file.sync_all()?;
         File::open(&self.objects)?.sync_all()?;
         File::open(&self.cache)?.sync_all()?;
@@ -750,6 +786,10 @@ impl Writer {
         let mut retained = 0;
         for (id, index_path) in sources {
             let index = read_index_from(&index_path)?;
+            let index_size = fs::metadata(&index_path)?.len();
+            if let Some(budget) = &self.capture_budget {
+                budget.reserve(index_size)?;
+            }
             for hash in index.files.iter().flat_map(|f| f.chunks.iter().flatten()) {
                 let destination = self.objects.join(hash);
                 if destination.exists() {
@@ -768,12 +808,23 @@ impl Writer {
                 }
             }
             let target = generations.join(&id);
-            fs::create_dir_all(&target)?;
-            fs::copy(&index_path, target.join(INDEX))?;
-            // A retained index is as durable as the checkpoint's own: flush
-            // the copy and the directory entry that names it.
-            File::open(target.join(INDEX))?.sync_all()?;
-            File::open(&target)?.sync_all()?;
+            let write_index = || -> io::Result<()> {
+                fs::create_dir_all(&generations)?;
+                fs::create_dir(&target)?;
+                fs::copy(&index_path, target.join(INDEX))?;
+                File::open(target.join(INDEX))?.sync_all()?;
+                File::open(&target)?.sync_all()?;
+                Ok(())
+            };
+            if let Err(error) = write_index() {
+                if target.exists() {
+                    fs::remove_dir_all(&target)?;
+                }
+                if generations.is_dir() && fs::read_dir(&generations)?.next().is_none() {
+                    fs::remove_dir(&generations)?;
+                }
+                return Err(error);
+            }
             retained += 1;
         }
         if retained > 0 {
@@ -1045,6 +1096,23 @@ pub struct LineageRecord {
 
 /// Record a published checkpoint in the store's lineage index.
 pub fn record_lineage(store: &Path, record: &LineageRecord) -> io::Result<()> {
+    write_lineage(store, record, None)
+}
+
+/// Record a newly published checkpoint within its capture's byte allowance.
+pub fn record_lineage_with_capture_budget(
+    store: &Path,
+    record: &LineageRecord,
+    capture_budget: &CaptureBudget,
+) -> io::Result<()> {
+    write_lineage(store, record, Some(capture_budget))
+}
+
+fn write_lineage(
+    store: &Path,
+    record: &LineageRecord,
+    capture_budget: Option<&CaptureBudget>,
+) -> io::Result<()> {
     if !valid_generation_id(&record.id) {
         return Err(invalid("invalid checkpoint generation id"));
     }
@@ -1053,8 +1121,12 @@ pub fn record_lineage(store: &Path, record: &LineageRecord) -> io::Result<()> {
     let final_path = dir.join(format!("{}.json", record.id));
     let temp = dir.join(format!(".{}.json.tmp", record.id));
     {
+        let bytes = serde_json::to_vec(record)?;
+        if let Some(budget) = capture_budget {
+            budget.reserve(bytes.len() as u64)?;
+        }
         let mut file = File::create(&temp)?;
-        file.write_all(&serde_json::to_vec(record)?)?;
+        file.write_all(&bytes)?;
         file.sync_all()?;
     }
     fs::rename(&temp, &final_path)?;
@@ -1222,22 +1294,25 @@ struct Pool {
     window: usize,
     inline_paths: (std::path::PathBuf, std::path::PathBuf),
     options: WriteOptions,
+    capture_budget: Option<CaptureBudget>,
     // Released only after its workers are joined, by Drop or `shutdown`.
     permit: Option<WorkerPermit>,
 }
 
 impl Pool {
-    fn start_with_options(cache: &Path, objects: &Path, options: WriteOptions) -> io::Result<Self> {
-        Self::start_with_budget_options(cache, objects, process_worker_budget(), options)
-    }
-
     #[cfg(test)]
     fn start_with_budget(
         cache: &Path,
         objects: &Path,
         budget: Arc<WorkerBudget>,
     ) -> io::Result<Self> {
-        Self::start_with_budget_options(cache, objects, budget, WriteOptions::default())
+        Self::start_with_budget_options(
+            cache,
+            objects,
+            budget,
+            WriteOptions::default(),
+            None,
+        )
     }
 
     fn start_with_budget_options(
@@ -1245,12 +1320,21 @@ impl Pool {
         objects: &Path,
         budget: Arc<WorkerBudget>,
         options: WriteOptions,
+        capture_budget: Option<CaptureBudget>,
     ) -> io::Result<Self> {
-        Self::start_with_spawner_options(cache, objects, budget, worker_threads(), options, |job| {
-            thread::Builder::new()
-                .name("checkpoint-store".into())
-                .spawn(job)
-        })
+        Self::start_with_spawner_options(
+            cache,
+            objects,
+            budget,
+            worker_threads(),
+            options,
+            capture_budget,
+            |job| {
+                thread::Builder::new()
+                    .name("checkpoint-store".into())
+                    .spawn(job)
+            },
+        )
     }
 
     #[cfg(test)]
@@ -1267,6 +1351,7 @@ impl Pool {
             budget,
             requested,
             WriteOptions::default(),
+            None,
             spawn,
         )
     }
@@ -1277,6 +1362,7 @@ impl Pool {
         budget: Arc<WorkerBudget>,
         requested: usize,
         options: WriteOptions,
+        capture_budget: Option<CaptureBudget>,
         mut spawn: impl FnMut(Box<dyn FnOnce() + Send>) -> io::Result<thread::JoinHandle<()>>,
     ) -> io::Result<Self> {
         let permit = budget.acquire(requested);
@@ -1289,6 +1375,7 @@ impl Pool {
             let receiver = Arc::clone(&receiver);
             let cache = cache.to_path_buf();
             let objects = objects.to_path_buf();
+            let capture_budget = capture_budget.clone();
             let worker = spawn(Box::new(move || loop {
                 let next = receiver.lock().unwrap_or_else(|e| e.into_inner()).recv();
                 let Ok((seq, mut bytes, read, done)) = next else {
@@ -1298,7 +1385,13 @@ impl Pool {
                     if let Some(read) = &read {
                         read_chunk(read, &mut bytes)?;
                     }
-                    store_chunk(&cache, &objects, &bytes, options)
+                    store_chunk(
+                        &cache,
+                        &objects,
+                        &bytes,
+                        options,
+                        capture_budget.as_ref(),
+                    )
                 });
                 // The submitter may already have abandoned this file; its
                 // receiver being gone is not an error here.
@@ -1321,6 +1414,7 @@ impl Pool {
             window,
             inline_paths: (cache.to_path_buf(), objects.to_path_buf()),
             options,
+            capture_budget,
             permit: Some(permit),
         })
     }
@@ -1342,6 +1436,7 @@ impl Pool {
                     &self.inline_paths.1,
                     &bytes,
                     self.options,
+                    self.capture_budget.as_ref(),
                 )
             });
             return done.send(Done { seq, bytes, result }).map_err(|_| ());
@@ -1553,6 +1648,7 @@ fn store_chunk(
     objects: &Path,
     bytes: &[u8],
     options: WriteOptions,
+    capture_budget: Option<&CaptureBudget>,
 ) -> io::Result<ChunkResult> {
     let mut stats = WriteStats::default();
     let count = bytes.len() as u64;
@@ -1574,10 +1670,13 @@ fn store_chunk(
     match existing {
         Ok(_) => stats.reused_bytes += count,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let compressed = zstd::bulk::compress(bytes, 3)?;
+            if let Some(budget) = capture_budget {
+                budget.reserve(compressed.len() as u64)?;
+            }
             let mut temp = tempfile::Builder::new()
                 .prefix(OBJECT_STAGING_PREFIX)
                 .tempfile_in(cache)?;
-            let compressed = zstd::bulk::compress(bytes, 3)?;
             temp.write_all(&compressed)?;
             if options.defer_object_sync {
                 let (_, path) = temp.keep().map_err(|error| error.error)?;
@@ -2042,6 +2141,77 @@ pub fn materialize_at(
     output: &Path,
 ) -> io::Result<PackManifest> {
     materialize_generation(directory, Some(generation), output, None)
+}
+
+/// Materialize only the checkpoint assets needed by a private raw restore.
+/// The full logical output extent is charged before the destination is made.
+pub fn materialize_private_raw_at(
+    directory: &Path,
+    generation: Option<&str>,
+    output: &Path,
+    expected_checkpoint: &smolvm_pack::format::PortableCheckpointManifest,
+    required: &[(String, u64)],
+    budget: &ByteBudget,
+) -> io::Result<PackManifest> {
+    let index = read_index_at(directory, generation)?;
+    if index.manifest.checkpoint.as_ref() != Some(expected_checkpoint) || required.is_empty() {
+        return Err(invalid("private raw restore requires checkpoint assets"));
+    }
+    let mut expected = HashMap::with_capacity(required.len());
+    for (path, size) in required {
+        if !safe_relative(path) || expected.insert(path.as_str(), *size).is_some() {
+            return Err(invalid("private raw restore has an invalid asset list"));
+        }
+    }
+    let selected: Vec<_> = index
+        .files
+        .iter()
+        .filter(|file| expected.contains_key(file.path.as_str()))
+        .collect();
+    if selected.len() != expected.len()
+        || selected
+            .iter()
+            .any(|file| expected.get(file.path.as_str()) != Some(&file.size))
+    {
+        return Err(invalid("private raw restore asset index does not match manifest"));
+    }
+    let total = selected.iter().try_fold(0u64, |total, file| {
+        total
+            .checked_add(file.size)
+            .ok_or_else(|| invalid("private raw restore size overflow"))
+    })?;
+    budget.ensure_available(total)?;
+    budget.reserve(total)?;
+    fs::create_dir(output)?;
+    let objects = directory.join("objects");
+    for entry in selected {
+        let destination = output.join(&entry.path);
+        fs::create_dir_all(
+            destination
+                .parent()
+                .ok_or_else(|| invalid("missing asset parent"))?,
+        )?;
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&destination)?;
+        file.set_len(entry.size)?;
+        for (index, hash) in entry.chunks.iter().enumerate() {
+            let offset = index as u64 * CHUNK_SIZE as u64;
+            let count = (entry.size - offset).min(CHUNK_SIZE as u64) as usize;
+            if let Some(hash) = hash {
+                let bytes = read_object(&objects.join(hash), hash, count)?;
+                write_at(&file, offset, &bytes)?;
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(entry.mode))?;
+        }
+    }
+    Ok(index.manifest)
 }
 
 /// Restore with a bounded LRU of pristine materializations keyed by the full
@@ -3177,7 +3347,7 @@ pub fn export_chunked(
     output: &Path,
     decorate: impl FnOnce(&mut PackManifest),
 ) -> io::Result<ExportStats> {
-    export_chunked_with(directory, base, output, decorate, true)
+    export_chunked_inner(directory, base, output, None, decorate, true)
 }
 
 /// [`export_chunked`] without syncing the artifact's bytes before it is
@@ -3190,13 +3360,37 @@ pub fn export_chunked_deferred_sync(
     output: &Path,
     decorate: impl FnOnce(&mut PackManifest),
 ) -> io::Result<ExportStats> {
-    export_chunked_with(directory, base, output, decorate, false)
+    export_chunked_inner(directory, base, output, None, decorate, false)
 }
 
-fn export_chunked_with(
+/// [`export_chunked`] while accounting every copied and archived byte against
+/// the live capture's finite allowance.
+pub fn export_chunked_with_capture_budget(
     directory: &Path,
     base: Option<&Path>,
     output: &Path,
+    capture_budget: &CaptureBudget,
+    decorate: impl FnOnce(&mut PackManifest),
+) -> io::Result<ExportStats> {
+    export_chunked_inner(directory, base, output, Some(capture_budget), decorate, true)
+}
+
+/// Like [`export_chunked_with_capture_budget`], leaving the final sync to the caller.
+pub fn export_chunked_deferred_sync_with_capture_budget(
+    directory: &Path,
+    base: Option<&Path>,
+    output: &Path,
+    capture_budget: &CaptureBudget,
+    decorate: impl FnOnce(&mut PackManifest),
+) -> io::Result<ExportStats> {
+    export_chunked_inner(directory, base, output, Some(capture_budget), decorate, false)
+}
+
+fn export_chunked_inner(
+    directory: &Path,
+    base: Option<&Path>,
+    output: &Path,
+    capture_budget: Option<&CaptureBudget>,
     decorate: impl FnOnce(&mut PackManifest),
     durable: bool,
 ) -> io::Result<ExportStats> {
@@ -3209,6 +3403,10 @@ fn export_chunked_with(
     let own = read_index(directory)?;
     let base_index = base.map(read_index).transpose()?;
     let skip: HashSet<&str> = base_index.as_ref().map(own_objects).unwrap_or_default();
+    let stored_index = directory.join(INDEX);
+    if let Some(capture_budget) = capture_budget {
+        capture_budget.reserve(fs::metadata(&stored_index)?.len())?;
+    }
     let parent = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -3218,7 +3416,7 @@ fn export_chunked_with(
         .tempdir_in(parent)?;
     let staging = temporary.path().join("staging");
     fs::create_dir_all(staging.join("objects"))?;
-    fs::copy(directory.join(INDEX), staging.join(INDEX))?;
+    fs::copy(&stored_index, staging.join(INDEX))?;
     let mut stats = ExportStats::default();
     let objects = directory.join("objects");
     for hash in own_objects(&own) {
@@ -3230,6 +3428,9 @@ fn export_chunked_with(
         require_object_file(&source)?;
         let target = staging.join("objects").join(hash);
         if fs::hard_link(&source, &target).is_err() {
+            if let Some(capture_budget) = capture_budget {
+                capture_budget.reserve(fs::metadata(&source)?.len())?;
+            }
             fs::copy(&source, &target)?;
         }
         stats.objects += 1;
@@ -3275,14 +3476,27 @@ fn export_chunked_with(
     let mut collector =
         smolvm_pack::assets::AssetCollector::new(staging).map_err(|e| invalid(e.to_string()))?;
     collector.set_object_order(order);
+    let collector = match capture_budget {
+        Some(capture_budget) => collector.with_capture_budget(capture_budget.clone()),
+        None => collector,
+    };
     let artifact = temporary.path().join("export.smolcheckpoint");
-    let mut packer = smolvm_pack::packer::Packer::new(manifest).with_asset_collector(collector);
-    if !durable {
-        packer = packer.with_deferred_artifact_sync();
-    }
+    let packer = smolvm_pack::packer::Packer::new(manifest).with_asset_collector(collector);
+    let packer = match capture_budget {
+        Some(capture_budget) => packer.with_capture_budget(capture_budget.clone()),
+        None => packer,
+    };
+    let packer = if durable {
+        packer
+    } else {
+        packer.with_deferred_artifact_sync()
+    };
     let info = packer
         .pack_artifact(&artifact)
-        .map_err(|e| invalid(e.to_string()))?;
+        .map_err(|error| match error {
+            smolvm_pack::PackError::Io(error) => error,
+            error => invalid(error.to_string()),
+        })?;
     if durable {
         File::open(&artifact)?.sync_all()?;
     }
@@ -4698,6 +4912,197 @@ mod tests {
     }
 
     #[test]
+    fn capture_budget_bounds_store_object_and_index_writes() {
+        use std::num::NonZeroU64;
+
+        let bytes = vec![0x5a; 1024];
+        let hash = digest(&bytes);
+        let compressed = zstd::bulk::compress(&bytes, 3).unwrap();
+        let capture_manifest = manifest();
+        let expected_index = serde_json::to_vec(&Index {
+            version: VERSION,
+            chunk_size: CHUNK_SIZE,
+            manifest: capture_manifest.clone(),
+            files: vec![StoredFile {
+                path: "checkpoint/memory.bin".into(),
+                size: bytes.len() as u64,
+                mode: 0o600,
+                chunks: vec![Some(hash)],
+            }],
+        })
+        .unwrap();
+        let exact_limit = (CAPTURE_MAGIC.len() + compressed.len() + expected_index.len()) as u64;
+
+        let exact_root = tempfile::tempdir().unwrap();
+        let exact_directory = exact_root.path().join("exact");
+        fs::create_dir(&exact_directory).unwrap();
+        let exact_budget = CaptureBudget::new(NonZeroU64::new(exact_limit).unwrap());
+        let mut exact = Writer::new_with_options_and_capture_budget(
+            &exact_root.path().join("exact-cache"),
+            &exact_directory,
+            WriteOptions::default(),
+            exact_budget.clone(),
+        )
+        .unwrap();
+        let exact_file = exact
+            .ingest(
+                "checkpoint/memory.bin",
+                bytes.len() as u64,
+                0o600,
+                &mut &*bytes,
+            )
+            .unwrap();
+        assert_eq!(
+            exact_budget.used(),
+            (CAPTURE_MAGIC.len() + compressed.len()) as u64
+        );
+        exact
+            .finish(&exact_directory, capture_manifest.clone(), vec![exact_file])
+            .unwrap();
+        assert_eq!(exact_budget.used(), exact_limit);
+        assert_eq!(fs::read(exact_directory.join(INDEX)).unwrap(), expected_index);
+        assert_eq!(
+            fs::metadata(exact_directory.join(INDEX)).unwrap().len(),
+            expected_index.len() as u64
+        );
+
+        let short_root = tempfile::tempdir().unwrap();
+        let short_directory = short_root.path().join("short");
+        fs::create_dir(&short_directory).unwrap();
+        let short_budget = CaptureBudget::new(NonZeroU64::new(exact_limit - 1).unwrap());
+        let mut short = Writer::new_with_options_and_capture_budget(
+            &short_root.path().join("short-cache"),
+            &short_directory,
+            WriteOptions::default(),
+            short_budget.clone(),
+        )
+        .unwrap();
+        let short_file = short
+            .ingest(
+                "checkpoint/memory.bin",
+                bytes.len() as u64,
+                0o600,
+                &mut &*bytes,
+            )
+            .unwrap();
+        assert_eq!(
+            short
+                .finish(&short_directory, capture_manifest.clone(), vec![short_file])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::StorageFull
+        );
+        assert!(!short_directory.join(INDEX).exists());
+        assert!(short_budget.used() <= exact_limit - 1);
+
+        let rejected_root = tempfile::tempdir().unwrap();
+        let rejected_directory = rejected_root.path().join("rejected");
+        fs::create_dir(&rejected_directory).unwrap();
+        let rejected_budget = CaptureBudget::new(
+            NonZeroU64::new((CAPTURE_MAGIC.len() + compressed.len() - 1) as u64).unwrap(),
+        );
+        let mut rejected = Writer::new_with_options_and_capture_budget(
+            &rejected_root.path().join("rejected-cache"),
+            &rejected_directory,
+            WriteOptions::default(),
+            rejected_budget.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            rejected
+                .ingest(
+                    "checkpoint/memory.bin",
+                    bytes.len() as u64,
+                    0o600,
+                    &mut &*bytes,
+                )
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::StorageFull
+        );
+        assert_eq!(
+            fs::read_dir(rejected_root.path().join("rejected-cache/objects"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(rejected_budget.used(), CAPTURE_MAGIC.len() as u64);
+    }
+
+    #[test]
+    fn retained_index_budget_failure_does_not_leave_a_broken_generation_directory() {
+        use std::num::NonZeroU64;
+
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let source = root.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let mut source_writer = Writer::new(&cache, &source).unwrap();
+        let mut source_files = Vec::new();
+        for index in 0..32 {
+            source_files.push(
+                source_writer
+                    .ingest(&format!("empty/{index}"), 0, 0o600, &mut &[][..])
+                    .unwrap(),
+            );
+        }
+        source_writer
+            .finish(
+                &source,
+                lineage_manifest(G1, None, "2026-01-01T00:00:00Z"),
+                source_files,
+            )
+            .unwrap();
+        let source_index_size = fs::metadata(source.join(INDEX)).unwrap().len();
+
+        let probe = root.path().join("probe");
+        fs::create_dir(&probe).unwrap();
+        let mut probe_writer = Writer::new(&cache, &probe).unwrap();
+        let probe_file = probe_writer
+            .ingest("checkpoint/memory.bin", 0, 0o600, &mut &[][..])
+            .unwrap();
+        probe_writer
+            .finish(
+                &probe,
+                lineage_manifest(G2, Some(G1), "2026-01-02T00:00:00Z"),
+                vec![probe_file],
+            )
+            .unwrap();
+        let own_index_size = fs::metadata(probe.join(INDEX)).unwrap().len();
+        assert!(source_index_size > own_index_size);
+
+        let target = root.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let budget = CaptureBudget::new(
+            NonZeroU64::new((CAPTURE_MAGIC.len() as u64) + own_index_size).unwrap(),
+        );
+        let mut writer = Writer::new_with_options_and_capture_budget(
+            &cache,
+            &target,
+            WriteOptions::default(),
+            budget,
+        )
+        .unwrap();
+        let file = writer
+            .ingest("checkpoint/memory.bin", 0, 0o600, &mut &[][..])
+            .unwrap();
+        let error = writer
+            .retain_generations_from(&target, &source, None, 1)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert!(!target.join(GENERATIONS).exists());
+
+        writer
+            .finish(
+                &target,
+                lineage_manifest(G2, Some(G1), "2026-01-02T00:00:00Z"),
+                vec![file],
+            )
+            .unwrap();
+        assert_eq!(lineage_of(&target).unwrap().len(), 1);
+    }
+
+    #[test]
     fn sparse_runtime_memory_skips_whole_holes_and_restores_exact_bytes() {
         let root = tempfile::tempdir().unwrap();
         let saved = root.path().join("saved");
@@ -4747,6 +5152,44 @@ mod tests {
             &[0x5A; 513]
         );
         assert!(bytes[3 * CHUNK_SIZE + 1537..].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn private_raw_materialization_charges_sparse_logical_extent_before_output() {
+        use std::num::NonZeroU64;
+
+        let root = tempfile::tempdir().unwrap();
+        let saved = root.path().join("saved");
+        fs::create_dir(&saved).unwrap();
+        let sparse = root.path().join("sparse-memory");
+        let logical_size = 32 * 1024 * 1024;
+        let mut sparse_file = File::create(&sparse).unwrap();
+        sparse_file.set_len(logical_size).unwrap();
+        let mut writer = Writer::new(&root.path().join("cache"), &saved).unwrap();
+        let file = writer
+            .ingest_sparse_file("checkpoint/memory.bin", 0o600, &mut sparse_file)
+            .unwrap();
+        let mut stored_manifest = lineage_manifest(G1, None, "2026-01-01T00:00:00Z");
+        stored_manifest.checkpoint.as_mut().unwrap().memory.size = logical_size;
+        writer
+            .finish(&saved, stored_manifest.clone(), vec![file])
+            .unwrap();
+        let expected_checkpoint = stored_manifest.checkpoint.as_ref().unwrap();
+        let required = vec![("checkpoint/memory.bin".to_string(), logical_size)];
+        let output = root.path().join("restore");
+        let budget = ByteBudget::new(NonZeroU64::new(1024 * 1024).unwrap());
+        let error = materialize_private_raw_at(
+            &saved,
+            None,
+            &output,
+            expected_checkpoint,
+            &required,
+            &budget,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert!(!output.exists());
+        assert_eq!(budget.used(), 0);
     }
 
     fn lineage_manifest(id: &str, parent: Option<&str>, created_at: &str) -> PackManifest {
@@ -5331,6 +5774,105 @@ mod tests {
         // The library keeps only the most recently used entries.
         remember_base(&library, &second, &second_tree, 1).unwrap();
         assert_eq!(fs::read_dir(&library).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn bounded_delta_export_charges_index_archive_and_final_file_before_publication() {
+        use smolvm_pack::capture_budget::CaptureBudget;
+        use std::num::NonZeroU64;
+
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let stored = root.path().join("stored");
+        fs::create_dir(&stored).unwrap();
+        let bytes = vec![0x5a; CHUNK_SIZE + 257];
+        let mut writer = Writer::new(&cache, &stored).unwrap();
+        let file = writer
+            .ingest(
+                "checkpoint/memory.bin",
+                bytes.len() as u64,
+                0o600,
+                &mut &*bytes,
+            )
+            .unwrap();
+        writer
+            .finish(
+                &stored,
+                lineage_manifest(&"c".repeat(32), None, "stable"),
+                vec![file],
+            )
+            .unwrap();
+
+        let measured_output = root.path().join("measured.checkpoint");
+        let measured = export_chunked(&stored, None, &measured_output, |_| {}).unwrap();
+        let stored_index_bytes = fs::metadata(stored.join(INDEX)).unwrap().len();
+        let required = stored_index_bytes + 2 * measured.bytes;
+
+        let before_early_failure = fs::read_dir(root.path()).unwrap().count();
+        let early_budget = CaptureBudget::new(NonZeroU64::new(stored_index_bytes - 1).unwrap());
+        let early_output = root.path().join("early.checkpoint");
+        assert_eq!(
+            export_chunked_with_capture_budget(
+                &stored,
+                None,
+                &early_output,
+                &early_budget,
+                |_| {},
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::StorageFull
+        );
+        assert_eq!(early_budget.used(), 0);
+        assert!(!early_output.exists());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), before_early_failure);
+
+        let mid_write_budget = CaptureBudget::new(
+            NonZeroU64::new(stored_index_bytes + measured.bytes - 1).unwrap(),
+        );
+        let mid_write_output = root.path().join("mid-write.checkpoint");
+        assert_eq!(
+            export_chunked_with_capture_budget(
+                &stored,
+                None,
+                &mid_write_output,
+                &mid_write_budget,
+                |_| {},
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::StorageFull
+        );
+        assert!(mid_write_budget.used() <= stored_index_bytes + measured.bytes - 1);
+        assert!(!mid_write_output.exists());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), before_early_failure);
+
+        let exact_budget = CaptureBudget::new(NonZeroU64::new(required).unwrap());
+        let exact_output = root.path().join("exact.checkpoint");
+        let exact = export_chunked_with_capture_budget(
+            &stored,
+            None,
+            &exact_output,
+            &exact_budget,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(exact.bytes, measured.bytes);
+        assert_eq!(exact_budget.used(), required);
+        assert_eq!(fs::metadata(exact_output).unwrap().len(), measured.bytes);
+
+        let deferred_budget = CaptureBudget::new(NonZeroU64::new(required).unwrap());
+        let deferred_output = root.path().join("deferred.checkpoint");
+        let deferred = export_chunked_deferred_sync_with_capture_budget(
+            &stored,
+            None,
+            &deferred_output,
+            &deferred_budget,
+            |_| {},
+        ).unwrap();
+        assert_eq!(deferred.bytes, measured.bytes);
+        assert_eq!(deferred_budget.used(), required);
+        assert_eq!(fs::read(deferred_output).unwrap(), fs::read(measured_output).unwrap());
     }
 
     /// Capture `bytes` as generation `id`, retaining `parent`'s generations.

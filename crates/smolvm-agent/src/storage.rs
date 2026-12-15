@@ -15,10 +15,14 @@ use crate::process::{WaitResult, TIMEOUT_EXIT_CODE};
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use smolvm_oci_layer::extract_oci_layer;
-use smolvm_oci_layer::{decompress_layer_reader, extract_oci_layer_with_size};
+use smolvm_oci_layer::{
+    decompress_layer_reader, extract_oci_layer_with_budget, extract_oci_layer_with_size,
+    inspect_oci_archive,
+};
 use smolvm_protocol::guest_env;
 use smolvm_protocol::{
-    image_repo, normalize_image_ref, ImageInfo, OverlayInfo, RegistryAuth, StorageStatus,
+    image_repo, normalize_image_ref, ImageInfo, ImageInitializeOptions,
+    ImageInitializeReceipt, OverlayInfo, RegistryAuth, StorageStatus,
 };
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -34,12 +38,14 @@ const LAYERS_DIR: &str = "layers";
 const CONFIGS_DIR: &str = "configs";
 const MANIFESTS_DIR: &str = "manifests";
 const IMAGE_METADATA_DIR: &str = "image-metadata";
+const MAX_IMAGE_IMPORT_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 const OVERLAYS_DIR: &str = "overlays";
 const WORKSPACE_DIR: &str = "workspace";
 const DOCKER_HUB_AUTH_CONFIG_KEY: &str = "https://index.docker.io/v1/";
 const DOCKER_HUB_REGISTRY_ALIASES: &[&str] = &["docker.io", "index.docker.io"];
 /// Username Docker uses when the secret is an OAuth identity token.
 const DOCKER_IDENTITY_TOKEN_USERNAME: &str = "<token>";
+static IMAGE_INITIALIZE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn validate_storage_id(value: &str, context: &str) -> Result<()> {
     if value.is_empty() {
@@ -1879,6 +1885,28 @@ pub(crate) fn archive_scratch_dir() -> PathBuf {
         dir
     } else {
         std::env::temp_dir()
+    }
+}
+
+pub(crate) fn image_import_scratch_dir() -> Result<PathBuf> {
+    let root = Path::new(STORAGE_ROOT);
+    let root_metadata = std::fs::symlink_metadata(root)?;
+    if !root_metadata.is_dir() || root_metadata.file_type().is_symlink() {
+        return Err(StorageError::new("guest storage root is not a real directory"));
+    }
+    let scratch = root.join("tmp");
+    match std::fs::symlink_metadata(&scratch) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(scratch),
+        Ok(_) => Err(StorageError::new(
+            "image import scratch path is not a real directory",
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(&scratch)?;
+            Ok(scratch)
+        }
+        Err(error) => Err(StorageError::new(format!(
+            "inspect image import scratch path: {error}"
+        ))),
     }
 }
 
@@ -4001,6 +4029,305 @@ where
     })
 }
 
+pub fn initialize_image_from_archive(
+    archive_path: &Path,
+    options: &ImageInitializeOptions,
+    budget: &smolvm_protocol::ByteBudget,
+) -> Result<ImageInitializeReceipt> {
+    initialize_image_from_archive_at(archive_path, Path::new(STORAGE_ROOT), options, budget)
+}
+
+fn initialize_image_from_archive_at(
+    archive_path: &Path,
+    root: &Path,
+    options: &ImageInitializeOptions,
+    budget: &smolvm_protocol::ByteBudget,
+) -> Result<ImageInitializeReceipt> {
+    options
+        .validate()
+        .map_err(|reason| StorageError::new(reason.to_string()))?;
+    if options.archive_bytes > smolvm_protocol::FILE_TRANSFER_MAX_TOTAL
+        || budget.used() != options.archive_bytes
+        || budget.limit().get() != options.activation_budget_bytes
+    {
+        return Err(StorageError::new(
+            "image import upload does not match its finite byte budget",
+        ));
+    }
+    let _guard = IMAGE_INITIALIZE_LOCK
+        .lock()
+        .map_err(|_| StorageError::new("image initialization lock is poisoned"))?;
+    let mut archive = std::fs::File::open(archive_path)?;
+    let before = archive.metadata()?;
+    if !before.is_file() || before.len() != options.archive_bytes {
+        return Err(StorageError::new(
+            "uploaded OCI archive size does not match its sealed identity",
+        ));
+    }
+    let mut archive_hash = Sha256::new();
+    let mut hash_buffer = Box::new([0u8; 64 * 1024]);
+    loop {
+        let count = archive.read(&mut hash_buffer[..])?;
+        if count == 0 {
+            break;
+        }
+        archive_hash.update(&hash_buffer[..count]);
+    }
+    if format!("sha256:{:x}", archive_hash.finalize()) != options.archive_sha256 {
+        return Err(StorageError::new(
+            "uploaded OCI archive digest does not match its sealed identity",
+        ));
+    }
+    let remaining = budget.limit().get().checked_sub(budget.used()).ok_or_else(|| {
+        StorageError::new("image import budget accounting overflow")
+    })?;
+    let plan = inspect_oci_archive(&mut archive, options.archive_bytes, remaining)
+        .map_err(|error| StorageError::new(format!("inspect OCI archive: {error}")))?;
+    if plan.manifest_digest != options.manifest_digest
+        || plan.config_digest != options.config_digest
+    {
+        return Err(StorageError::new(
+            "uploaded OCI manifest or config does not match its sealed identity",
+        ));
+    }
+    archive.seek(SeekFrom::Start(0))?;
+    let mut verified_hash = Sha256::new();
+    loop {
+        let count = archive.read(&mut hash_buffer[..])?;
+        if count == 0 {
+            break;
+        }
+        verified_hash.update(&hash_buffer[..count]);
+    }
+    if format!("sha256:{:x}", verified_hash.finalize()) != options.archive_sha256 {
+        return Err(StorageError::new(
+            "uploaded OCI archive changed while it was inspected",
+        ));
+    }
+
+    let image = format!("local:{}", &options.archive_sha256[7..]);
+    let cache_image = normalize_image_ref(&image);
+    let root_metadata = std::fs::symlink_metadata(root)?;
+    if !root_metadata.is_dir() || root_metadata.file_type().is_symlink() {
+        return Err(StorageError::new(
+            "image import storage root is not a real directory",
+        ));
+    }
+    let mut unique_layers = Vec::with_capacity(plan.unique_layer_count);
+    let mut seen = std::collections::HashSet::new();
+    let mut new_file_bytes = 0u64;
+    let mut new_metadata_bytes = 0u64;
+    for layer in &plan.layers {
+        if !seen.insert(layer.digest.as_str()) {
+            continue;
+        }
+        let layer_id = layer.digest.strip_prefix("sha256:").unwrap_or(&layer.digest);
+        let layer_dir = root.join(LAYERS_DIR).join(layer_id);
+        let marker = layer_ok_marker(&layer_dir);
+        let size_marker = layer_size_marker(&layer_dir);
+        let cached = checked_existing_layer(&layer_dir, &marker, &size_marker)?;
+        if !cached {
+            new_file_bytes = new_file_bytes
+                .checked_add(layer.expanded_file_bytes)
+                .ok_or_else(|| StorageError::new("OCI layer file size overflow"))?;
+            new_metadata_bytes = new_metadata_bytes
+                .checked_add(22)
+                .ok_or_else(|| StorageError::new("OCI metadata size overflow"))?;
+        }
+        unique_layers.push((layer.clone(), layer_dir, marker, size_marker, cached));
+    }
+    let size_path = image_size_cache_path(root, &cache_image);
+    let size_text = plan.expanded_file_bytes.to_string();
+    let manifest_path = root
+        .join(MANIFESTS_DIR)
+        .join(sanitize_image_name(&cache_image) + ".json");
+    let config_path = root.join(CONFIGS_DIR).join(format!(
+        "{}.json",
+        plan.config_digest.strip_prefix("sha256:").unwrap_or(&plan.config_digest)
+    ));
+    let metadata_bytes = (plan.manifest.len() as u64)
+        .checked_add(plan.config.len() as u64)
+        .and_then(|bytes| bytes.checked_add(new_metadata_bytes))
+        .and_then(|bytes| bytes.checked_add(size_text.len() as u64))
+        .ok_or_else(|| StorageError::new("OCI metadata size overflow"))?;
+    budget.ensure_available(
+        new_file_bytes
+            .checked_add(metadata_bytes)
+            .ok_or_else(|| StorageError::new("OCI import size overflow"))?,
+    )?;
+    validate_import_metadata_file(&config_path, &plan.config)?;
+    validate_import_metadata_file(&manifest_path, &plan.manifest)?;
+    validate_import_metadata_file(&size_path, size_text.as_bytes())?;
+
+    for (layer, layer_dir, marker, size_marker, cached) in &unique_layers {
+        if *cached {
+            continue;
+        }
+        remove_incomplete_layer(layer_dir, marker, size_marker)?;
+        std::fs::create_dir(layer_dir)?;
+        archive.seek(SeekFrom::Start(layer.offset))?;
+        let reader = (&mut archive).take(layer.size);
+        let extracted = match extract_oci_layer_with_budget(reader, layer_dir, budget) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let cleanup = std::fs::remove_dir_all(layer_dir);
+                if let Err(cleanup_error) = cleanup {
+                    if cleanup_error.kind() != std::io::ErrorKind::NotFound {
+                        return Err(StorageError::new(format!(
+                            "OCI layer extraction failed: {error}; cleanup failed: {cleanup_error}"
+                        )));
+                    }
+                }
+                return Err(StorageError::new(format!("OCI layer extraction failed: {error}")));
+            }
+        };
+        if extracted != layer.expanded_file_bytes {
+            return Err(StorageError::new(
+                "OCI layer expanded bytes changed after planning",
+            ));
+        }
+    }
+    sync_layer_writeback(root)?;
+
+    budget.reserve(metadata_bytes)?;
+    for (layer, _, marker, size_marker, cached) in &unique_layers {
+        if *cached {
+            continue;
+        }
+        let size = layer.expanded_file_bytes.to_string();
+        write_import_file(marker, b"ok")?;
+        write_import_file(size_marker, size.as_bytes())?;
+    }
+    write_import_file(&config_path, &plan.config)?;
+    write_import_file(&size_path, size_text.as_bytes())?;
+    sync_layer_writeback(root)?;
+    write_import_file(&manifest_path, &plan.manifest)?;
+    sync_layer_writeback(root)?;
+
+    let receipt = ImageInitializeReceipt {
+        request_id: options.request_id.clone(),
+        archive_sha256: options.archive_sha256.clone(),
+        archive_bytes: options.archive_bytes,
+        manifest_digest: plan.manifest_digest.clone(),
+        config_digest: plan.config_digest.clone(),
+        platform: options.platform.clone(),
+        activation_budget_bytes: options.activation_budget_bytes,
+        image_reference: cache_image.clone(),
+        expanded_tar_bytes: plan.expanded_tar_bytes,
+        expanded_file_bytes: plan.expanded_file_bytes,
+        layer_count: plan.unique_layer_count as u64,
+    };
+    Ok(receipt)
+}
+
+fn checked_existing_layer(
+    layer_dir: &Path,
+    marker: &Path,
+    size_marker: &Path,
+) -> Result<bool> {
+    let exists = |path: &Path| -> Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_file() || metadata.file_type().is_dir() => {
+                if metadata.file_type().is_symlink() {
+                    return Err(StorageError::new("OCI cache path is a symbolic link"));
+                }
+                Ok(true)
+            }
+            Ok(_) => Err(StorageError::new("OCI cache path has an unsupported file type")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(StorageError::new(format!("inspect OCI cache path: {error}"))),
+        }
+    };
+    let dir_exists = exists(layer_dir)?;
+    let marker_exists = exists(marker)?;
+    let size_exists = exists(size_marker)?;
+    if marker_exists {
+        if !dir_exists || !size_exists || !layer_dir.is_dir() {
+            return Err(StorageError::new("OCI layer completion markers are inconsistent"));
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn remove_incomplete_layer(layer_dir: &Path, marker: &Path, size_marker: &Path) -> Result<()> {
+    for path in [layer_dir, marker, size_marker] {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(StorageError::new("OCI cache path is a symbolic link"));
+            }
+            Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(path)?,
+            Ok(_) => std::fs::remove_file(path)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(StorageError::new(format!("inspect OCI cache path: {error}"))),
+        }
+    }
+    Ok(())
+}
+
+fn validate_import_metadata_file(path: &Path, expected: &[u8]) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            Err(StorageError::new("OCI image metadata path is not a regular file"))
+        }
+        Ok(metadata) if metadata.len() > MAX_IMAGE_IMPORT_METADATA_BYTES => {
+            Err(StorageError::new("OCI image metadata exceeds its bounded size"))
+        }
+        Ok(_) => {
+            if std::fs::read(path)? == expected {
+                Ok(())
+            } else {
+                Err(StorageError::new("OCI image metadata identity conflicts with cache"))
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(StorageError::new(format!("inspect OCI image metadata: {error}"))),
+    }
+}
+
+fn write_import_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err(StorageError::new("OCI image metadata path is not a regular file"));
+        }
+        Ok(_) => {
+            if std::fs::read(path)? == bytes {
+                return Ok(());
+            }
+            return Err(StorageError::new("OCI image metadata identity conflicts with cache"));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(StorageError::new(format!("inspect OCI image metadata: {error}"))),
+    }
+    let temporary = path.with_file_name(format!(
+        ".image-import-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| StorageError::new(error.to_string()))?
+            .as_nanos()
+    ));
+    let result = (|| -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::hard_link(&temporary, path)?;
+        std::fs::remove_file(&temporary)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
 /// Inspect only completed local materializations; never extract during Query.
 fn query_packed_image(
     image: &str,
@@ -5447,9 +5774,16 @@ pub fn cleanup_overlay(workload_id: &str) -> Result<()> {
 ///
 /// Uses `Vec<u8>` so binary output is preserved end-to-end.
 pub struct RunResult {
+    /// CLI-compatible process status.
     pub exit_code: i32,
+    /// Bytes written to standard output before the process ended.
     pub stdout: Vec<u8>,
+    /// Bytes written to standard error before the process ended.
     pub stderr: Vec<u8>,
+    /// The guest watchdog ended execution at the requested deadline.
+    pub timed_out: bool,
+    /// The requesting host disconnected before the process ended.
+    pub client_disconnected: bool,
 }
 
 /// Prepared rootfs info for a single ephemeral run.
@@ -6307,6 +6641,8 @@ fn run_exec_in_container(
             exit_code,
             stdout: output.stdout,
             stderr: output.stderr,
+            timed_out: false,
+            client_disconnected: false,
         }),
         WaitResult::TimedOut { output, timeout_ms } => {
             let mut stderr = output.stderr;
@@ -6317,6 +6653,8 @@ fn run_exec_in_container(
                 exit_code: 124,
                 stdout: output.stdout,
                 stderr,
+                timed_out: true,
+                client_disconnected: false,
             })
         }
         WaitResult::ClientDisconnected { output } => {
@@ -6326,6 +6664,8 @@ fn run_exec_in_container(
                 exit_code: 137,
                 stdout: output.stdout,
                 stderr,
+                timed_out: false,
+                client_disconnected: true,
             })
         }
     }
@@ -6410,6 +6750,8 @@ fn run_with_crun(
                 exit_code,
                 stdout: output.stdout,
                 stderr: output.stderr,
+                timed_out: false,
+                client_disconnected: false,
             })
         }
         WaitResult::TimedOut { output, timeout_ms } => {
@@ -6426,6 +6768,8 @@ fn run_with_crun(
                 exit_code: TIMEOUT_EXIT_CODE,
                 stdout: output.stdout,
                 stderr,
+                timed_out: true,
+                client_disconnected: false,
             })
         }
         WaitResult::ClientDisconnected { output } => {
@@ -6443,6 +6787,8 @@ fn run_with_crun(
                 exit_code: 129, // SIGHUP convention for disconnect
                 stdout: output.stdout,
                 stderr,
+                timed_out: false,
+                client_disconnected: true,
             })
         }
     }
@@ -7433,6 +7779,224 @@ mod tests {
         ] {
             assert_eq!(super::plain_guest_path(given), plain, "{given}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn imports_only_the_planned_oci_identity_within_its_budget() {
+        use sha2::{Digest, Sha256};
+        use std::num::NonZeroU64;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        for directory in [super::LAYERS_DIR, super::CONFIGS_DIR, super::MANIFESTS_DIR] {
+            std::fs::create_dir(root.path().join(directory)).unwrap();
+        }
+        let owner = std::fs::metadata(root.path()).unwrap();
+        let uid = u64::from(owner.uid());
+        let gid = u64::from(owner.gid());
+
+        fn digest(bytes: &[u8]) -> String {
+            format!("sha256:{:x}", Sha256::digest(bytes))
+        }
+
+        fn append(
+            builder: &mut tar::Builder<Vec<u8>>,
+            name: &str,
+            bytes: &[u8],
+            uid: u64,
+            gid: u64,
+        ) {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_uid(uid);
+            header.set_gid(gid);
+            header.set_size(bytes.len() as u64);
+            builder.append_data(&mut header, name, bytes).unwrap();
+        }
+
+        let mut layer_builder = tar::Builder::new(Vec::new());
+        append(&mut layer_builder, "bin/node", b"node", uid, gid);
+        let layer = layer_builder.into_inner().unwrap();
+        let layer_digest = digest(&layer);
+        let config = serde_json::to_vec(&serde_json::json!({
+            "architecture": "arm64",
+            "os": "linux",
+            "rootfs": {"type": "layers", "diff_ids": [layer_digest]},
+            "config": {
+                "Env": ["NODE_VERSION=26.12.0"],
+                "Entrypoint": ["/usr/local/bin/node"],
+                "Cmd": ["--version"],
+                "WorkingDir": "/workspace",
+                "User": "1000:1000"
+            }
+        }))
+        .unwrap();
+        let config_digest = digest(&config);
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": config_digest,
+                "size": config.len()
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                "digest": layer_digest,
+                "size": layer.len()
+            }]
+        }))
+        .unwrap();
+        let manifest_digest = digest(&manifest);
+        let index = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "manifests": [{
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": manifest_digest,
+                "size": manifest.len(),
+                "platform": {"os": "linux", "architecture": "arm64", "variant": "v8"}
+            }]
+        }))
+        .unwrap();
+        let mut archive_builder = tar::Builder::new(Vec::new());
+        append(&mut archive_builder, "index.json", &index, uid, gid);
+        append(
+            &mut archive_builder,
+            &format!("blobs/sha256/{}", &manifest_digest[7..]),
+            &manifest,
+            uid,
+            gid,
+        );
+        append(
+            &mut archive_builder,
+            &format!("blobs/sha256/{}", &config_digest[7..]),
+            &config,
+            uid,
+            gid,
+        );
+        append(
+            &mut archive_builder,
+            &format!("blobs/sha256/{}", &layer_digest[7..]),
+            &layer,
+            uid,
+            gid,
+        );
+        let archive = archive_builder.into_inner().unwrap();
+        let archive_sha256 = digest(&archive);
+        let mut planned = std::io::Cursor::new(&archive);
+        let plan = smolvm_oci_layer::inspect_oci_archive(
+            &mut planned,
+            archive.len() as u64,
+            u64::MAX,
+        )
+        .unwrap();
+        let required = archive.len() as u64
+            + plan.expanded_tar_bytes
+            + plan.manifest.len() as u64
+            + plan.config.len() as u64
+            + (plan.unique_layer_count as u64 * 22)
+            + 20;
+        let options = smolvm_protocol::ImageInitializeOptions {
+            request_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
+            archive_sha256: archive_sha256.clone(),
+            archive_bytes: archive.len() as u64,
+            manifest_digest: manifest_digest.clone(),
+            config_digest: config_digest.clone(),
+            platform: "linux/arm64".into(),
+            activation_budget_bytes: required,
+        };
+        let archive_path = root.path().join("image.oci.tar");
+        std::fs::write(&archive_path, &archive).unwrap();
+        let budget = smolvm_protocol::ByteBudget::new(NonZeroU64::new(required).unwrap());
+        budget.reserve(archive.len() as u64).unwrap();
+
+        let receipt = super::initialize_image_from_archive_at(
+            &archive_path,
+            root.path(),
+            &options,
+            &budget,
+        )
+        .unwrap();
+        let image_reference = format!("local:{}", &archive_sha256[7..]);
+        let config_path = root.path().join(super::CONFIGS_DIR).join(format!(
+            "{}.json",
+            &config_digest[7..]
+        ));
+        let installed_layer = root
+            .path()
+            .join(super::LAYERS_DIR)
+            .join(&layer_digest[7..])
+            .join("bin/node");
+        assert_eq!(receipt.request_id, options.request_id);
+        assert_eq!(receipt.image_reference, image_reference);
+        assert_eq!(receipt.layer_count, 1);
+        assert_eq!(std::fs::read(installed_layer).unwrap(), b"node");
+        assert_eq!(std::fs::read(config_path).unwrap(), config);
+        assert!(budget.used() <= required);
+
+        let wrong_root = tempfile::tempdir().unwrap();
+        let mut wrong_options = options.clone();
+        wrong_options.manifest_digest = format!("sha256:{}", "0".repeat(64));
+        let wrong_budget = smolvm_protocol::ByteBudget::new(NonZeroU64::new(required).unwrap());
+        wrong_budget.reserve(archive.len() as u64).unwrap();
+        assert!(super::initialize_image_from_archive_at(
+            &archive_path,
+            wrong_root.path(),
+            &wrong_options,
+            &wrong_budget,
+        )
+        .is_err());
+        assert!(!wrong_root.path().join(super::LAYERS_DIR).exists());
+        assert!(wrong_budget.used() <= required);
+
+        let wrong_config_root = tempfile::tempdir().unwrap();
+        let mut wrong_config_options = options.clone();
+        wrong_config_options.config_digest = format!("sha256:{}", "0".repeat(64));
+        let wrong_config_budget =
+            smolvm_protocol::ByteBudget::new(NonZeroU64::new(required).unwrap());
+        wrong_config_budget
+            .reserve(archive.len() as u64)
+            .unwrap();
+        assert!(super::initialize_image_from_archive_at(
+            &archive_path,
+            wrong_config_root.path(),
+            &wrong_config_options,
+            &wrong_config_budget,
+        )
+        .is_err());
+        assert!(!wrong_config_root
+            .path()
+            .join(super::LAYERS_DIR)
+            .exists());
+
+        let mut changed_layer_archive = archive.clone();
+        let layer_offset = changed_layer_archive
+            .windows(layer.len())
+            .position(|window| window == layer)
+            .unwrap();
+        changed_layer_archive[layer_offset + 512] ^= 1;
+        let changed_layer_path = root.path().join("changed-layer.oci.tar");
+        std::fs::write(&changed_layer_path, &changed_layer_archive).unwrap();
+        let mut changed_layer_options = options;
+        changed_layer_options.archive_sha256 = digest(&changed_layer_archive);
+        let changed_layer_root = tempfile::tempdir().unwrap();
+        let changed_layer_budget =
+            smolvm_protocol::ByteBudget::new(NonZeroU64::new(required).unwrap());
+        changed_layer_budget
+            .reserve(changed_layer_archive.len() as u64)
+            .unwrap();
+        assert!(super::initialize_image_from_archive_at(
+            &changed_layer_path,
+            changed_layer_root.path(),
+            &changed_layer_options,
+            &changed_layer_budget,
+        )
+        .is_err());
+        assert!(!changed_layer_root
+            .path()
+            .join(super::LAYERS_DIR)
+            .exists());
     }
 
     #[cfg(target_os = "linux")]
@@ -8546,7 +9110,13 @@ mod tests {
             builder.finish().unwrap();
         }
 
-        extract_oci_layer(&buf[..], dest).expect("extraction should succeed");
+        let budget = smolvm_protocol::ByteBudget::new(
+            std::num::NonZeroU64::new(b"repo-contents".len() as u64).unwrap(),
+        );
+        let extracted = smolvm_oci_layer::extract_oci_layer_with_budget(&buf[..], dest, &budget)
+            .expect("budgeted extraction should succeed");
+        assert_eq!(extracted, b"repo-contents".len() as u64);
+        assert_eq!(budget.used(), extracted);
 
         // The real file extracted.
         assert_eq!(

@@ -22,7 +22,12 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
 use tracing::warn;
+
+mod archive;
+
+pub use archive::{inspect_oci_archive, OciArchivePlan, OciLayerDescriptor};
 
 /// OCI/AUFS whiteout marker that deletes a single name from lower layers
 /// (`.wh.<name>`).
@@ -217,6 +222,289 @@ pub fn decompress_layer_reader<'a>(
     }
 }
 
+/// Bounded measurements of one decompressed OCI layer stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerPlan {
+    /// Total decompressed tar bytes, including headers, metadata, padding and terminators.
+    pub expanded_tar_bytes: u64,
+    /// Logical bytes declared by regular files in the layer.
+    pub expanded_file_bytes: u64,
+    /// Number of tar entries, including metadata headers.
+    pub entry_count: u64,
+    pub expanded_sha256: String,
+}
+
+/// Measure one OCI layer without creating files. Sparse entries and metadata
+/// records larger than 64 KiB are rejected so the result bounds logical files
+/// and parser memory before activation effects begin.
+pub fn plan_oci_layer<R: Read>(reader: R, max_expanded_bytes: u64) -> std::io::Result<LayerPlan> {
+    const BLOCK_SIZE: u64 = 512;
+    const MAX_ENTRIES: u64 = 1_000_000;
+    const MAX_METADATA_BYTES: u64 = 64 * 1024;
+
+    let mut reader = LimitedReader {
+        inner: decompress_layer_reader(reader)?,
+        limit: max_expanded_bytes,
+        read: 0,
+        digest: Sha256::new(),
+    };
+    let mut entry_count = 0u64;
+    let mut expanded_file_bytes = 0u64;
+    let mut local_size = None;
+    // A pending extended header applies to the next yielded entry, matching
+    // the extractor: a second extended header errors, and a yielded global
+    // header voids the pending override instead of leaking it into a later
+    // file.
+    let mut pending_pax = false;
+    let mut saw_end = false;
+    loop {
+        let mut raw = [0u8; BLOCK_SIZE as usize];
+        match read_header_block(&mut reader, &mut raw)? {
+            false => break,
+            true if raw.iter().all(|byte| *byte == 0) => {
+                saw_end = true;
+                break;
+            }
+            true => {}
+        }
+        entry_count = entry_count.checked_add(1).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "layer entry count overflow")
+        })?;
+        if entry_count > MAX_ENTRIES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "layer exceeds the activation entry limit",
+            ));
+        }
+
+        let header = tar::Header::from_byte_slice(&raw);
+        let expected_checksum = header.cksum()?;
+        let actual_checksum = raw[..148]
+            .iter()
+            .chain(&raw[156..])
+            .fold(0u32, |sum, byte| sum + u32::from(*byte))
+            + 8 * u32::from(b' ');
+        if expected_checksum != actual_checksum {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "layer tar header checksum mismatch",
+            ));
+        }
+        let typeflag = raw[156];
+        if typeflag == b'S' {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "GNU sparse entries are outside the private activation profile",
+            ));
+        }
+        let header_size = header.entry_size()?;
+        if matches!(typeflag, b'x' | b'g' | b'L' | b'K') {
+            if header_size > MAX_METADATA_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "layer tar metadata exceeds the activation limit",
+                ));
+            }
+            let mut metadata = vec![0; header_size as usize];
+            reader.read_exact(&mut metadata)?;
+            skip_tar_padding(&mut reader, header_size)?;
+            if matches!(typeflag, b'x' | b'g') {
+                let size = parse_pax_metadata(&metadata)?;
+                if typeflag == b'g' && size.is_some() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "global PAX size overrides are outside the private activation profile",
+                    ));
+                }
+                if typeflag == b'x' {
+                    if pending_pax {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "consecutive PAX extended headers are outside the private activation profile",
+                        ));
+                    }
+                    pending_pax = true;
+                    local_size = size;
+                } else {
+                    pending_pax = false;
+                    local_size = None;
+                }
+            }
+            continue;
+        }
+
+        let size = local_size.take().unwrap_or(header_size);
+        pending_pax = false;
+        if matches!(typeflag, 0 | b'0' | b'7') {
+            expanded_file_bytes = expanded_file_bytes.checked_add(size).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "layer size overflow")
+            })?;
+        } else if size != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "non-file layer entries cannot carry payload bytes",
+            ));
+        }
+        skip_tar_entry_data(&mut reader, size)?;
+    }
+
+    if pending_pax {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "trailing PAX extended header describes no layer entry",
+        ));
+    }
+
+    if saw_end {
+        let mut buffer = [0u8; 8192];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    Ok(LayerPlan {
+        expanded_tar_bytes: reader.read,
+        expanded_file_bytes,
+        entry_count,
+        expanded_sha256: format!("sha256:{:x}", reader.digest.finalize()),
+    })
+}
+
+struct LimitedReader<R> {
+    inner: R,
+    limit: u64,
+    read: u64,
+    digest: Sha256,
+}
+
+impl<R: Read> Read for LimitedReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.read == self.limit {
+            let mut extra = [0u8; 1];
+            return match self.inner.read(&mut extra)? {
+                0 => Ok(0),
+                _ => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "layer exceeds the activation decompression limit",
+                )),
+            };
+        }
+        let allowed = buffer
+            .len()
+            .min(usize::try_from(self.limit - self.read).unwrap_or(usize::MAX));
+        let count = self.inner.read(&mut buffer[..allowed])?;
+        self.read += count as u64;
+        self.digest.update(&buffer[..count]);
+        Ok(count)
+    }
+}
+
+fn read_header_block<R: Read>(reader: &mut R, block: &mut [u8; 512]) -> std::io::Result<bool> {
+    let mut read = 0;
+    while read < block.len() {
+        match reader.read(&mut block[read..]) {
+            Ok(0) if read == 0 => return Ok(false),
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated layer tar header",
+                ));
+            }
+            Ok(count) => read += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
+}
+
+fn skip_tar_padding<R: Read>(reader: &mut R, size: u64) -> std::io::Result<()> {
+    let padded = size
+        .checked_add(511)
+        .map(|value| value & !511)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "layer size overflow"))?;
+    let mut remaining = padded - size;
+    let mut buffer = [0u8; 8192];
+    while remaining > 0 {
+        let amount = usize::try_from(remaining.min(buffer.len() as u64)).unwrap();
+        reader.read_exact(&mut buffer[..amount])?;
+        remaining -= amount as u64;
+    }
+    Ok(())
+}
+
+fn skip_tar_entry_data<R: Read>(reader: &mut R, size: u64) -> std::io::Result<()> {
+    let padded = size
+        .checked_add(511)
+        .map(|value| value & !511)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "layer size overflow"))?;
+    let mut remaining = padded;
+    let mut buffer = [0u8; 8192];
+    while remaining > 0 {
+        let amount = usize::try_from(remaining.min(buffer.len() as u64)).unwrap();
+        reader.read_exact(&mut buffer[..amount])?;
+        remaining -= amount as u64;
+    }
+    Ok(())
+}
+
+fn parse_pax_metadata(bytes: &[u8]) -> std::io::Result<Option<u64>> {
+    let mut offset = 0usize;
+    let mut size = None;
+    while offset < bytes.len() {
+        let separator = bytes[offset..]
+            .iter()
+            .position(|byte| *byte == b' ')
+            .map(|index| offset + index)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid PAX record"))?;
+        let record_len = std::str::from_utf8(&bytes[offset..separator])
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|length| *length > separator - offset + 1)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid PAX record length"))?;
+        let end = offset.checked_add(record_len).filter(|end| *end <= bytes.len())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "truncated PAX record"))?;
+        let content = &bytes[separator + 1..end];
+        let content = content.strip_suffix(b"\n").ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid PAX record terminator")
+        })?;
+        let equals = content.iter().position(|byte| *byte == b'=').ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid PAX key/value")
+        })?;
+        let key = &content[..equals];
+        let value = &content[equals + 1..];
+        if key.starts_with(b"GNU.sparse.") || (key == b"SCHILY.filetype" && value == b"sparse") {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "PAX sparse entries are outside the private activation profile",
+            ));
+        }
+        if key == b"size" {
+            if size.is_some() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "duplicate PAX size records are unsupported",
+                ));
+            }
+            size = Some(
+                std::str::from_utf8(value)
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .ok_or_else(|| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid PAX size")
+                    })?,
+            );
+        }
+        offset = end;
+    }
+    Ok(size)
+}
+
 /// The `.smolmachine` sidecar members that identify a smolmachine pack blob
 /// masquerading as an OCI layer: `agent-rootfs.tar` is the archive's first entry
 /// (so the guard fires before anything large is written) and `storage.ext4` is
@@ -274,6 +562,26 @@ pub fn extract_oci_layer<R: Read>(reader: R, dest: &Path) -> std::io::Result<()>
 /// post-extraction directory walk, which is especially costly inside a VM for
 /// package-heavy images containing hundreds of thousands of files.
 pub fn extract_oci_layer_with_size<R: Read>(reader: R, dest: &Path) -> std::io::Result<u64> {
+    extract_oci_layer_inner(reader, dest, None)
+}
+
+/// Extract an OCI layer while reserving every regular-file logical extent
+/// against a shared finite byte budget before unpacking it.
+pub fn extract_oci_layer_with_budget<R: Read>(
+    reader: R,
+    dest: &Path,
+    budget: &smolvm_protocol::ByteBudget,
+) -> std::io::Result<u64> {
+    extract_oci_layer_inner(reader, dest, Some(budget))
+}
+
+const MAX_BUDGETED_LAYER_ENTRIES: u64 = 1_000_000;
+
+fn extract_oci_layer_inner<R: Read>(
+    reader: R,
+    dest: &Path,
+    budget: Option<&smolvm_protocol::ByteBudget>,
+) -> std::io::Result<u64> {
     #[cfg(unix)]
     use std::collections::{HashMap, HashSet};
     #[cfg(unix)]
@@ -301,11 +609,29 @@ pub fn extract_oci_layer_with_size<R: Read>(reader: R, dest: &Path) -> std::io::
     #[cfg(unix)]
     let mut relaxed_parents = HashMap::<PathBuf, u32>::new();
     let mut logical_bytes = 0u64;
+    let mut entry_count = 0u64;
 
     for entry in archive.entries()? {
         let mut entry = entry?;
+        if budget.is_some() {
+            entry_count = entry_count.checked_add(1).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "layer entry count overflow")
+            })?;
+            if entry_count > MAX_BUDGETED_LAYER_ENTRIES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "layer exceeds the activation entry limit",
+                ));
+            }
+        }
         let path = entry.path()?.into_owned();
         let entry_type = entry.header().entry_type();
+        if budget.is_some() && entry_type == tar::EntryType::GNUSparse {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "GNU sparse entries are outside the private activation profile",
+            ));
+        }
 
         // A smolmachine PACK blob is not an OCI filesystem layer: it is a
         // .smolmachine sidecar carrying agent-rootfs.tar and a multi-GiB non-sparse
@@ -393,7 +719,15 @@ pub fn extract_oci_layer_with_size<R: Read>(reader: R, dest: &Path) -> std::io::
             }
         }
 
-        let entry_size = entry.header().size().unwrap_or(0);
+        let entry_size = entry.size();
+        if let Some(budget) = budget {
+            if matches!(
+                entry_type,
+                tar::EntryType::Regular | tar::EntryType::GNUSparse | tar::EntryType::Continuous
+            ) {
+                budget.reserve(entry_size)?;
+            }
+        }
         if let Err(e) = entry.unpack_in(dest) {
             // Regular files and directories failing is a real error; non-regular
             // entries (symlinks, device nodes, fifos) can fail benignly — skip.
@@ -415,7 +749,9 @@ pub fn extract_oci_layer_with_size<R: Read>(reader: R, dest: &Path) -> std::io::
             entry_type,
             tar::EntryType::Regular | tar::EntryType::GNUSparse | tar::EntryType::Continuous
         ) {
-            logical_bytes = logical_bytes.saturating_add(entry_size);
+            logical_bytes = logical_bytes.checked_add(entry_size).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "layer size overflow")
+            })?;
         }
 
         // A repeated directory entry may reset its own mode. Forget any earlier
@@ -496,6 +832,223 @@ mod tests {
                 .ino(),
             std::fs::metadata(destination.join(name)).unwrap().ino()
         );
+    }
+
+    fn pax_record(key: &str, value: &str) -> Vec<u8> {
+        let body = format!("{key}={value}\n");
+        let mut length = body.len() + 2;
+        loop {
+            let next = body.len() + format!("{length} ").len();
+            if next == length {
+                return format!("{length} {body}").into_bytes();
+            }
+            length = next;
+        }
+    }
+
+    fn append_pax_record(builder: &mut tar::Builder<Vec<u8>>, record: &[u8]) {
+        let mut header = tar::Header::new_gnu();
+        header.set_path("PaxHeaders/metadata").unwrap();
+        header.set_entry_type(tar::EntryType::XHeader);
+        header.set_size(record.len() as u64);
+        header.set_mode(0o600);
+        header.set_cksum();
+        builder.append(&header, record).unwrap();
+    }
+
+    fn pax_size_override_layer(raw_size: u64, payload: &[u8]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        append_pax_record(&mut builder, &pax_record("size", &payload.len().to_string()));
+
+        let mut header = tar::Header::new_gnu();
+        header.set_path("size-override").unwrap();
+        header.set_size(raw_size);
+        header.set_mode(0o600);
+        header.set_cksum();
+        let bytes = builder.get_mut();
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(payload);
+        bytes.resize(bytes.len() + (512 - payload.len() % 512) % 512, 0);
+        bytes.resize(bytes.len() + 1024, 0);
+        builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn layer_plan_bounds_stream_and_file_extents() {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut file = tar::Header::new_gnu();
+        file.set_path("image/file").unwrap();
+        file.set_size(5);
+        file.set_mode(0o644);
+        file.set_cksum();
+        builder.append(&file, &b"hello"[..]).unwrap();
+        let tar_bytes = builder.into_inner().unwrap();
+
+        let plan = plan_oci_layer(&tar_bytes[..], tar_bytes.len() as u64).unwrap();
+        assert_eq!(plan.expanded_tar_bytes, tar_bytes.len() as u64);
+        assert_eq!(plan.expanded_file_bytes, 5);
+        assert_eq!(plan.entry_count, 1);
+        assert_eq!(plan.expanded_sha256, format!("sha256:{:x}", Sha256::digest(&tar_bytes)));
+        assert!(plan_oci_layer(&tar_bytes[..], 1).is_err());
+    }
+
+    #[test]
+    fn layer_plan_rejects_gnu_sparse_entries() {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut file = tar::Header::new_gnu();
+        file.set_path("sparse").unwrap();
+        file.set_entry_type(tar::EntryType::GNUSparse);
+        file.set_size(0);
+        file.set_mode(0o600);
+        file.set_cksum();
+        builder.append(&file, &[][..]).unwrap();
+
+        let error = plan_oci_layer(&builder.into_inner().unwrap()[..], 1024).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn layer_plan_rejects_pax_sparse_metadata() {
+        let record = b"24 GNU.sparse.size=8192\n";
+        assert_eq!(record.len(), 24);
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut extension = tar::Header::new_gnu();
+        extension.set_path("PaxHeaders/file").unwrap();
+        extension.set_entry_type(tar::EntryType::XHeader);
+        extension.set_size(record.len() as u64);
+        extension.set_mode(0o600);
+        extension.set_cksum();
+        builder.append(&extension, &record[..]).unwrap();
+        let mut file = tar::Header::new_gnu();
+        file.set_path("sparse").unwrap();
+        file.set_size(1);
+        file.set_mode(0o600);
+        file.set_cksum();
+        builder.append(&file, &b"x"[..]).unwrap();
+
+        let error = plan_oci_layer(&builder.into_inner().unwrap()[..], 4096).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn consecutive_pax_headers_are_rejected_like_the_extractor() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = std::fs::metadata(tmp.path()).unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        append_pax_record(&mut builder, &pax_record("comment", "first"));
+        append_pax_record(&mut builder, &pax_record("comment", "second"));
+        let mut file = tar::Header::new_gnu();
+        file.set_path("real-file").unwrap();
+        file.set_size(4);
+        file.set_mode(0o644);
+        file.set_uid(owner.uid() as u64);
+        file.set_gid(owner.gid() as u64);
+        file.set_cksum();
+        builder.append(&file, &b"data"[..]).unwrap();
+        let bytes = builder.into_inner().unwrap();
+
+        assert!(plan_oci_layer(&bytes[..], bytes.len() as u64).is_err());
+        assert!(extract_oci_layer_with_size(&bytes[..], tmp.path()).is_err());
+    }
+
+    #[test]
+    fn yielded_global_header_voids_a_pending_pax_size() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = std::fs::metadata(tmp.path()).unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        append_pax_record(&mut builder, &pax_record("size", "4096"));
+        let mut global = tar::Header::new_gnu();
+        global.set_path("pax_global_header").unwrap();
+        global.set_entry_type(tar::EntryType::XGlobalHeader);
+        global.set_size(pax_record("comment", "global").len() as u64);
+        global.set_mode(0o600);
+        global.set_uid(owner.uid() as u64);
+        global.set_gid(owner.gid() as u64);
+        global.set_cksum();
+        builder
+            .append(&global, &pax_record("comment", "global")[..])
+            .unwrap();
+        let mut file = tar::Header::new_gnu();
+        file.set_path("real-file").unwrap();
+        file.set_size(4);
+        file.set_mode(0o644);
+        file.set_uid(owner.uid() as u64);
+        file.set_gid(owner.gid() as u64);
+        file.set_cksum();
+        builder.append(&file, &b"data"[..]).unwrap();
+        let bytes = builder.into_inner().unwrap();
+
+        let plan = plan_oci_layer(&bytes[..], bytes.len() as u64).unwrap();
+        assert_eq!(plan.expanded_file_bytes, 4);
+        let extracted = extract_oci_layer_with_size(&bytes[..], tmp.path()).unwrap();
+        assert_eq!(extracted, 4);
+    }
+
+    #[test]
+    fn trailing_pax_header_describes_no_entry() {
+        let mut builder = tar::Builder::new(Vec::new());
+        append_pax_record(&mut builder, &pax_record("comment", "dangling"));
+        let bytes = builder.into_inner().unwrap();
+        assert!(plan_oci_layer(&bytes[..], bytes.len() as u64).is_err());
+    }
+
+    #[test]
+    fn layer_plan_reads_file_after_nonempty_pax_metadata() {
+        let mut builder = tar::Builder::new(Vec::new());
+        append_pax_record(&mut builder, &pax_record("path", "short-name"));
+        let mut file = tar::Header::new_gnu();
+        file.set_size(1);
+        file.set_mode(0o600);
+        builder.append_data(&mut file, "short-name", &b"x"[..]).unwrap();
+
+        let bytes = builder.into_inner().unwrap();
+        let plan = plan_oci_layer(&bytes[..], bytes.len() as u64).unwrap();
+        assert_eq!(plan.expanded_file_bytes, 1);
+    }
+
+    #[test]
+    fn layer_plan_reads_file_after_gnu_longname_metadata() {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut file = tar::Header::new_gnu();
+        file.set_size(1);
+        file.set_mode(0o600);
+        builder
+            .append_data(&mut file, "x".repeat(300), &b"x"[..])
+            .unwrap();
+
+        let bytes = builder.into_inner().unwrap();
+        let plan = plan_oci_layer(&bytes[..], bytes.len() as u64).unwrap();
+        assert_eq!(plan.expanded_file_bytes, 1);
+    }
+
+    #[test]
+    fn layer_plan_uses_pax_size_override_for_file_extent() {
+        let bytes = pax_size_override_layer(1, b"hello");
+        let plan = plan_oci_layer(&bytes[..], bytes.len() as u64).unwrap();
+        assert_eq!(plan.expanded_file_bytes, 5);
+    }
+
+    #[test]
+    fn extraction_reserves_effective_pax_size_before_writing() {
+        use std::num::NonZeroU64;
+
+        let mismatched_header = pax_size_override_layer(1, b"hello");
+        let destination = tempfile::tempdir().unwrap();
+        let too_small = smolvm_protocol::ByteBudget::new(NonZeroU64::new(4).unwrap());
+        let error = extract_oci_layer_with_budget(
+            &mismatched_header[..],
+            destination.path(),
+            &too_small,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+        assert!(!destination.path().join("size-override").exists());
+        assert_eq!(too_small.used(), 0);
+
     }
 
     #[test]
@@ -810,5 +1363,34 @@ mod tests {
             std::fs::read(destination.join("nested/two")).unwrap(),
             b"45678"
         );
+    }
+
+    #[test]
+    fn budget_rejects_a_file_extent_before_unpacking_it() {
+        use std::num::NonZeroU64;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        let payload = b"too large";
+        let mut file = tar::Header::new_gnu();
+        file.set_path("large").unwrap();
+        file.set_size(payload.len() as u64);
+        file.set_mode(0o600);
+        file.set_cksum();
+        builder.append(&file, &payload[..]).unwrap();
+        let destination = tmp.path().join("layer");
+        std::fs::create_dir(&destination).unwrap();
+        let budget = smolvm_protocol::ByteBudget::new(NonZeroU64::new(4).unwrap());
+
+        let error = extract_oci_layer_with_budget(
+            &builder.into_inner().unwrap()[..],
+            &destination,
+            &budget,
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+        assert!(!destination.join("large").exists());
+        assert_eq!(budget.used(), 0);
     }
 }

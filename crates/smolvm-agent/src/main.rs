@@ -126,6 +126,7 @@ mod memory_trim;
 mod mount_owner;
 mod network;
 mod nsfile;
+mod strict_read;
 mod oci;
 mod paths;
 mod pod;
@@ -2413,6 +2414,24 @@ fn run_server_with_listener(
 /// the field due to the flatten + internally-tagged enum limitation.
 /// Re-extracts the value from the raw JSON payload.
 fn patch_timeout_ms(request: &mut AgentRequest, raw: &[u8]) {
+    if let AgentRequest::ExecutionResultV2 { request } = request {
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(raw) {
+            if let Some(timeout_ms) = value
+                .get("request")
+                .and_then(|request| request.get("timeout_ms"))
+                .and_then(serde_json::Value::as_u64)
+            {
+                match request.as_mut() {
+                    AgentRequest::VmExec { timeout_ms: slot, .. }
+                    | AgentRequest::Run { timeout_ms: slot, .. } if slot.is_none() => {
+                        *slot = Some(timeout_ms);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return;
+    }
     let needs_patch = matches!(
         request,
         AgentRequest::VmExec {
@@ -2586,6 +2605,8 @@ fn handle_connection(stream: &mut impl ReadWrite) -> Result<(), Box<dyn std::err
 
         debug!(method = %request.log_summary(), "received request");
 
+        let would_replace_upload = matches!(request, AgentRequest::ImageInitializeBegin { .. })
+            && (write_session.is_some() || directory_session.is_some());
         // A new operation aborts staged uploads, including requests handled by
         // early streaming branches below. Only upload chunks retain a session.
         if !matches!(request, AgentRequest::FileWriteChunk { .. }) {
@@ -2629,7 +2650,12 @@ fn handle_connection(stream: &mut impl ReadWrite) -> Result<(), Box<dyn std::err
 
         // Held until this request is answered; released before the next one
         // on the same connection is read.
-        let _work = needs_work_slot(&request).then(|| WORK_SLOTS.acquire());
+        let image_chunk_owns_work = matches!(request, AgentRequest::FileWriteChunk { .. })
+            && write_session
+                .as_ref()
+                .is_some_and(WriteSession::is_image_initialize);
+        let mut work_permit = (needs_work_slot(&request) && !image_chunk_owns_work)
+            .then(|| WORK_SLOTS.acquire());
 
         if let AgentRequest::Shutdown {
             progress,
@@ -2787,6 +2813,10 @@ fn handle_connection(stream: &mut impl ReadWrite) -> Result<(), Box<dyn std::err
 
         // Handle FileRead with chunked streaming (replaces the old
         // single-shot FileData path that capped files at ~16 MiB).
+        if let AgentRequest::ReadFileStrict { ref spec, ref target } = request {
+            handle_strict_file_read(stream, spec, target)?;
+            continue;
+        }
         if let AgentRequest::FileRead {
             ref path,
             ref target,
@@ -2872,6 +2902,33 @@ fn handle_connection(stream: &mut impl ReadWrite) -> Result<(), Box<dyn std::err
                 continue;
             }
         }
+        if let AgentRequest::ImageInitializeBegin { options } = request {
+            if !ensure_storage_mounted() {
+                send_response(
+                    stream,
+                    &AgentResponse::error(
+                        "guest storage disk is unavailable",
+                        error_codes::FILE_IO_FAILED,
+                    ),
+                )?;
+                continue;
+            }
+            if would_replace_upload {
+                send_response(
+                    stream,
+                    &AgentResponse::error(
+                        "image initialization cannot replace an active file transfer",
+                        error_codes::INVALID_REQUEST,
+                    ),
+                )?;
+                continue;
+            }
+            let (new_session, response) =
+                handle_image_initialize_begin(options, work_permit.take());
+            write_session = new_session;
+            send_response(stream, &response)?;
+            continue;
+        }
         if let AgentRequest::FileWriteChunk { data, done } = request {
             // The last chunk syncs the staged file and, for a running
             // container, copies it into the container: for a large file that
@@ -2931,6 +2988,34 @@ fn handle_request(
     request: AgentRequest,
     client_fd: Option<std::os::unix::io::RawFd>,
 ) -> AgentResponse {
+    let (request, typed_result) = match request {
+        AgentRequest::ExecutionResultV2 { request } => {
+            let accepted = match request.as_ref() {
+                AgentRequest::VmExec {
+                    interactive: false,
+                    tty: false,
+                    background: false,
+                    ..
+                } => true,
+                AgentRequest::Run {
+                    interactive: false,
+                    tty: false,
+                    detached: false,
+                    background: false,
+                    ..
+                } => true,
+                _ => false,
+            };
+            if !accepted {
+                return AgentResponse::error(
+                    "typed execution results require buffered noninteractive VmExec or Run",
+                    error_codes::INVALID_REQUEST,
+                );
+            }
+            (*request, true)
+        }
+        request => (request, false),
+    };
     // Ensure storage is mounted for operations that need it.
     // Ping, NetworkTest, VmExec, and Shutdown don't access /storage.
     match &request {
@@ -2959,6 +3044,7 @@ fn handle_request(
                 smolvm_protocol::container_session::CAPABILITY.to_string(),
                 smolvm_protocol::QUIESCED_SHUTDOWN_CAPABILITY.to_string(),
                 smolvm_protocol::PREPARE_FILE_ACCESS_CAPABILITY.to_string(),
+                smolvm_protocol::IMAGE_IMPORT_CAPABILITY.to_string(),
                 smolvm_protocol::ONLINE_FILESYSTEM_GROWTH_CAPABILITY.to_string(),
                 smolvm_protocol::ONLINE_CPU_GROWTH_CAPABILITY.to_string(),
                 smolvm_protocol::OFFLINE_CPU_SHRINK_CAPABILITY.to_string(),
@@ -2966,6 +3052,7 @@ fn handle_request(
                 smolvm_protocol::GRACEFUL_WORKLOAD_STOP_CAPABILITY.to_string(),
                 smolvm_protocol::LIVE_CREDENTIAL_TRUST_CAPABILITY.to_string(),
                 smolvm_protocol::PUSHED_CREDENTIAL_TRUST_CAPABILITY.to_string(),
+                smolvm_protocol::EXECUTION_RESULT_V2_CAPABILITY.to_string(),
             ];
             #[cfg(target_os = "linux")]
             if workload::logs_enabled() {
@@ -3046,6 +3133,7 @@ fn handle_request(
             refreshed_trust()
         }
         AgentRequest::RefreshCredentialTrust => refreshed_trust(),
+        AgentRequest::CpuStatus => handle_cpu_status(),
         AgentRequest::PressureStatus => handle_pressure_status(),
         AgentRequest::AttachMount {
             share,
@@ -3209,13 +3297,14 @@ fn handle_request(
             tty: false,
             stdin_data,
             ..
-        } => handle_vm_exec(
+        } => handle_vm_exec_with_result(
             &command,
             &env,
             workdir.as_deref(),
             timeout_ms,
             client_fd,
             stdin_data.as_deref(),
+            typed_result,
         ),
 
         AgentRequest::VmExec { .. } => {
@@ -3275,6 +3364,7 @@ fn handle_request(
                     client_fd,
                     unprivileged,
                     &s3_volumes,
+                    typed_result,
                 )
             }
         }
@@ -3312,6 +3402,7 @@ fn handle_request(
         // per-connection session state so they can't land here.
         AgentRequest::FileWriteBegin { .. }
         | AgentRequest::DirectoryWriteBegin { .. }
+        | AgentRequest::ImageInitializeBegin { .. }
         | AgentRequest::FileWriteChunk { .. } => AgentResponse::error(
             "streaming file write must be handled at connection level",
             error_codes::INTERNAL_ERROR,
@@ -3320,6 +3411,7 @@ fn handle_request(
         // Streaming read goes through `handle_connection`'s explicit
         // dispatch so it can emit multiple responses per request.
         AgentRequest::FileRead { .. }
+        | AgentRequest::ReadFileStrict { .. }
         | AgentRequest::ArchiveDirectory { .. }
         | AgentRequest::ContainerDiff { .. } => AgentResponse::error(
             "streaming read must be handled at connection level",
@@ -3428,6 +3520,7 @@ fn handle_request(
             dns,
             dns_options,
         } => container::handle_set_primary_address(&address, &gateway, &dns, &dns_options),
+        AgentRequest::ExecutionResultV2 { .. } => unreachable!("typed execution request was unwrapped"),
     }
 }
 
@@ -3891,6 +3984,9 @@ struct WriteSession {
     total_size: u64,
     /// Filesystem the upload targets; decides the namespace at finalize.
     root: io_target::IoRoot,
+    image_initialize: Option<smolvm_protocol::ImageInitializeOptions>,
+    image_budget: Option<smolvm_protocol::ByteBudget>,
+    _work_permit: Option<ConnectionPermit>,
 }
 
 impl WriteSession {
@@ -3941,7 +4037,60 @@ impl WriteSession {
             bytes_written: 0,
             total_size,
             root,
+            image_initialize: None,
+            image_budget: None,
+            _work_permit: None,
         })
+    }
+
+    fn open_image_initialize(
+        options: smolvm_protocol::ImageInitializeOptions,
+        work_permit: Option<ConnectionPermit>,
+    ) -> std::io::Result<Self> {
+        options
+            .validate()
+            .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidInput, reason))?;
+        if options.archive_bytes > smolvm_protocol::FILE_TRANSFER_MAX_TOTAL {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "OCI archive exceeds the guest transfer limit",
+            ));
+        }
+        let budget = smolvm_protocol::ByteBudget::new(
+            std::num::NonZeroU64::new(options.activation_budget_bytes).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "activation budget is zero")
+            })?,
+        );
+        budget.reserve(options.archive_bytes)?;
+        let scratch = storage::image_import_scratch_dir().map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::Other, error.to_string())
+        })?;
+        let staging_target = scratch.join(format!(".image-import-{}", options.request_id));
+        let guest_path = staging_target.to_string_lossy().into_owned();
+        let root = io_target::IoRoot::resolve(None).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "image import requires guest root")
+        })?;
+        let mut session = Self::open(
+            guest_path,
+            Some(staging_target),
+            None,
+            None,
+            None,
+            options.archive_bytes,
+            root,
+        )?;
+        #[cfg(unix)]
+        session
+            .tmp_file
+            .set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        session.image_initialize = Some(options);
+        session.image_budget = Some(budget);
+        session._work_permit = work_permit;
+        Ok(session)
+    }
+
+    fn is_image_initialize(&self) -> bool {
+        self.image_initialize.is_some()
     }
 
     /// Append a chunk; returns AgentResponse on error.
@@ -4001,6 +4150,17 @@ impl WriteSession {
                 format!("failed to sync staging file: {}", e),
                 error_codes::FILE_IO_FAILED,
             );
+        }
+        if let (Some(options), Some(budget)) =
+            (self.image_initialize.as_ref(), self.image_budget.as_ref())
+        {
+            return match storage::initialize_image_from_archive(&self.tmp_path, options, budget) {
+                Ok(receipt) => AgentResponse::ImageInitialized { receipt },
+                Err(error) => AgentResponse::error(
+                    format!("initialize OCI image: {error}"),
+                    error_codes::FILE_IO_FAILED,
+                ),
+            };
         }
         // A running workload reads the CONTAINER filesystem, not the agent's
         // namespace — finalize through the ns helper there, mirroring the
@@ -4162,6 +4322,22 @@ fn handle_file_write_begin(
     }
 }
 
+fn handle_image_initialize_begin(
+    options: smolvm_protocol::ImageInitializeOptions,
+    work_permit: Option<ConnectionPermit>,
+) -> (Option<WriteSession>, AgentResponse) {
+    match WriteSession::open_image_initialize(options, work_permit) {
+        Ok(session) => (Some(session), AgentResponse::Ok { data: None }),
+        Err(error) => (
+            None,
+            AgentResponse::error(
+                format!("failed to begin OCI image initialization: {error}"),
+                error_codes::INVALID_REQUEST,
+            ),
+        ),
+    }
+}
+
 /// Append a chunk to the open session (if any). Called from the
 /// connection loop. On `done`, the session is consumed and the file
 /// is finalized.
@@ -4306,6 +4482,38 @@ fn send_data_chunks_body<R: Read>(
             },
         )?;
     }
+}
+
+fn handle_strict_file_read(
+    stream: &mut WireStream<impl Write>,
+    spec: &smolvm_protocol::StrictFileReadSpec,
+    target: &WorkloadTarget,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use smolvm_protocol::StrictFileReadOutcome;
+    if let Err(reason) = spec.validate() { return send_response(stream, &AgentResponse::StrictFileRead { outcome: StrictFileReadOutcome::Rejected { reason } }); }
+    let root = match io_target::IoRoot::resolve(Some(target)) { Ok(root) => root, Err(response) => return send_response(stream, &response) };
+    let mut chunk = |bytes: &[u8]| {
+        send_response(stream, &AgentResponse::DataChunk { data: bytes.to_vec(), done: false })
+            .map_err(|error| std::io::Error::other(error.to_string()))
+    };
+    let outcome = match root.namespace() {
+        nsfile::GuestNs::Container(namespace) => namespace.strict_read(spec, &mut chunk)?,
+        nsfile::GuestNs::Root(_) => {
+            let mut selected = spec.clone();
+            let namespace = match root.overlay_merged_root() {
+                Some(merged) => {
+                    if selected.root == "/workspace" || selected.root.starts_with("/workspace/") {
+                        selected.root = selected.root.strip_prefix("/workspace").unwrap().to_owned();
+                        if selected.root.is_empty() { selected.root = "/".into(); }
+                        std::path::PathBuf::from("/storage/workspace")
+                    } else { merged }
+                }
+                None => std::path::PathBuf::from("/"),
+            };
+            crate::strict_read::read_at(&namespace, &selected, &mut chunk)?
+        }
+    };
+    send_response(stream, &AgentResponse::StrictFileRead { outcome })
 }
 
 /// Stream a file from the guest filesystem to the host as a
@@ -8101,6 +8309,16 @@ fn cap_exec_response(resp: AgentResponse) -> AgentResponse {
             return err;
         }
     }
+    if let AgentResponse::ExecutionCompleted {
+        ref stdout,
+        ref stderr,
+        ..
+    } = resp
+    {
+        if let Some(err) = oversized_output_error(stdout, stderr) {
+            return err;
+        }
+    }
     resp
 }
 
@@ -8145,6 +8363,7 @@ fn run_in_keepalive_container(
     stdin_data: Option<&str>,
     client_fd: Option<std::os::unix::io::RawFd>,
     s3_volumes: &[smolvm_protocol::S3Volume],
+    typed_result: bool,
 ) -> Result<AgentResponse, Box<dyn std::error::Error>> {
     use std::io::Write as _;
 
@@ -8251,23 +8470,49 @@ fn run_in_keepalive_container(
     )?;
 
     Ok(match result {
-        crate::process::WaitResult::Completed { exit_code, output } => AgentResponse::Completed {
-            exit_code,
-            stdout: output.stdout,
-            stderr: output.stderr,
-        },
+        crate::process::WaitResult::Completed { exit_code, output } => {
+            if typed_result {
+                AgentResponse::ExecutionCompleted {
+                    outcome: smolvm_protocol::ExecutionOutcome::GuestExit { exit_code },
+                    stdout: output.stdout,
+                    stderr: output.stderr,
+                }
+            } else {
+                AgentResponse::Completed {
+                    exit_code,
+                    stdout: output.stdout,
+                    stderr: output.stderr,
+                }
+            }
+        }
         crate::process::WaitResult::TimedOut { output, timeout_ms } => {
             let mut stderr = output.stderr;
-            stderr.extend_from_slice(
-                format!("\ncommand timed out after {}ms", timeout_ms).as_bytes(),
-            );
-            AgentResponse::Completed {
-                exit_code: crate::process::TIMEOUT_EXIT_CODE,
-                stdout: output.stdout,
-                stderr,
+            if !typed_result {
+                stderr.extend_from_slice(
+                    format!("\ncommand timed out after {}ms", timeout_ms).as_bytes(),
+                );
+            }
+            if typed_result {
+                AgentResponse::ExecutionCompleted {
+                    outcome: smolvm_protocol::ExecutionOutcome::TimedOut,
+                    stdout: output.stdout,
+                    stderr,
+                }
+            } else {
+                AgentResponse::Completed {
+                    exit_code: crate::process::TIMEOUT_EXIT_CODE,
+                    stdout: output.stdout,
+                    stderr,
+                }
             }
         }
         crate::process::WaitResult::ClientDisconnected { output } => {
+            if typed_result {
+                return Ok(AgentResponse::error(
+                    "client disconnected during execution",
+                    error_codes::EXEC_FAILED,
+                ));
+            }
             let mut stderr = output.stderr;
             stderr.extend_from_slice(b"\nclient disconnected");
             AgentResponse::Completed {
@@ -8328,6 +8573,7 @@ fn handle_run(
     client_fd: Option<std::os::unix::io::RawFd>,
     unprivileged: bool,
     s3_volumes: &[smolvm_protocol::S3Volume],
+    typed_result: bool,
 ) -> AgentResponse {
     info!(image = %image, command = ?command, mounts = ?mounts, timeout_ms = ?timeout_ms, persistent = persistent_overlay_id.is_some(), stdin = stdin_data.is_some(), "running command");
     let workload_user = machine_workload_user(persistent_overlay_id, workload_user);
@@ -8389,6 +8635,7 @@ fn handle_run(
                 stdin_data,
                 client_fd,
                 s3_volumes,
+                typed_result,
             ) {
                 Ok(resp) => return cap_exec_response(resp),
                 Err(e) => {
@@ -8422,6 +8669,21 @@ fn handle_run(
         client_fd,
         unprivileged,
     ) {
+        Ok(result) if typed_result && result.client_disconnected => AgentResponse::error(
+            "client disconnected during execution",
+            error_codes::EXEC_FAILED,
+        ),
+        Ok(result) if typed_result => cap_exec_response(AgentResponse::ExecutionCompleted {
+            outcome: if result.timed_out {
+                smolvm_protocol::ExecutionOutcome::TimedOut
+            } else {
+                smolvm_protocol::ExecutionOutcome::GuestExit {
+                    exit_code: result.exit_code,
+                }
+            },
+            stdout: result.stdout,
+            stderr: result.stderr,
+        }),
         Ok(result) => cap_exec_response(AgentResponse::Completed {
             exit_code: result.exit_code,
             stdout: result.stdout,
@@ -8910,6 +9172,40 @@ fn handle_memory_status() -> AgentResponse {
     AgentResponse::from_result(read_meminfo("/proc/meminfo"), error_codes::STATUS_FAILED)
 }
 
+fn handle_cpu_status() -> AgentResponse {
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let status = u64::try_from(ticks)
+        .ok()
+        .filter(|ticks| *ticks > 0)
+        .ok_or_else(|| std::io::Error::other("guest clock tick rate is unavailable"))
+        .and_then(|ticks| read_cpu_status("/proc/stat", ticks));
+    AgentResponse::from_result(status, error_codes::STATUS_FAILED)
+}
+
+fn read_cpu_status(path: &str, ticks_per_second: u64) -> std::io::Result<smolvm_protocol::CpuStatus> {
+    let text = std::fs::read_to_string(path)?;
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "aggregate cpu line is malformed");
+    let line = text.lines().next().ok_or_else(invalid)?;
+    let mut fields = line.split_whitespace();
+    if fields.next() != Some("cpu") {
+        return Err(invalid());
+    }
+    let ticks: Vec<u64> = fields
+        .take(7)
+        .map(|field| field.parse::<u64>().map_err(|_| invalid()))
+        .collect::<std::io::Result<_>>()?;
+    if ticks.len() < 7 {
+        return Err(invalid());
+    }
+    let busy_ticks = [0, 1, 2, 5, 6]
+        .iter()
+        .try_fold(0u64, |total, index| total.checked_add(ticks[*index]))
+        .ok_or_else(invalid)?;
+    let busy_ns = u64::try_from(u128::from(busy_ticks) * 1_000_000_000 / u128::from(ticks_per_second))
+        .map_err(|_| invalid())?;
+    Ok(smolvm_protocol::CpuStatus { busy_ns })
+}
+
 /// Parse the `Key:  value kB` lines of a meminfo file into bytes.
 fn read_meminfo(path: &str) -> std::io::Result<smolvm_protocol::MemoryStatus> {
     let text = std::fs::read_to_string(path)?;
@@ -9203,6 +9499,18 @@ fn handle_vm_exec(
     client_fd: Option<std::os::unix::io::RawFd>,
     stdin_data: Option<&str>,
 ) -> AgentResponse {
+    handle_vm_exec_with_result(command, env, workdir, timeout_ms, client_fd, stdin_data, false)
+}
+
+fn handle_vm_exec_with_result(
+    command: &[String],
+    env: &[(String, String)],
+    workdir: Option<&str>,
+    timeout_ms: Option<u64>,
+    client_fd: Option<std::os::unix::io::RawFd>,
+    stdin_data: Option<&str>,
+    typed_result: bool,
+) -> AgentResponse {
     info!(command = ?command, "executing directly in VM");
 
     if command.is_empty() {
@@ -9304,6 +9612,7 @@ fn handle_vm_exec(
 
     let mut timed_out_ms = None;
     let mut killed = false;
+    let mut client_disconnected = false;
     let exit_code = loop {
         match child.try_wait() {
             Ok(Some(status)) => break process::exit_code_from_status(&status),
@@ -9324,6 +9633,7 @@ fn handle_vm_exec(
                         // holding the stdout pipe if only `sh` dies.
                         process::kill_child_group_tree(&mut child);
                         killed = true;
+                        client_disconnected = true;
                         break 129; // SIGHUP convention: killed by disconnect
                     }
                 }
@@ -9384,8 +9694,25 @@ fn handle_vm_exec(
     if stdout.len() > MAX_OUTPUT || stderr.len() > MAX_OUTPUT {
         return truncated_output_error();
     }
-    if let Some(timeout_ms) = timed_out_ms {
+    if typed_result && client_disconnected {
+        return AgentResponse::error(
+            "client disconnected during execution",
+            error_codes::EXEC_FAILED,
+        );
+    }
+    if let Some(timeout_ms) = timed_out_ms.filter(|_| !typed_result) {
         stderr.extend_from_slice(format!("\ncommand timed out after {}ms", timeout_ms).as_bytes());
+    }
+    if typed_result {
+        return cap_exec_response(AgentResponse::ExecutionCompleted {
+            outcome: if timed_out_ms.is_some() {
+                smolvm_protocol::ExecutionOutcome::TimedOut
+            } else {
+                smolvm_protocol::ExecutionOutcome::GuestExit { exit_code }
+            },
+            stdout,
+            stderr,
+        });
     }
     AgentResponse::Completed {
         exit_code,
@@ -11574,6 +11901,50 @@ mod tests {
         assert!(stderr.is_empty());
     }
 
+    #[test]
+    #[cfg(unix)]
+    fn typed_vm_exec_distinguishes_authored_124_and_deadline_with_partial_output() {
+        let authored = handle_vm_exec_with_result(
+            &["sh".into(), "-c".into(), "exit 124".into()],
+            &[],
+            None,
+            Some(5000),
+            None,
+            None,
+            true,
+        );
+        assert!(matches!(
+            authored,
+            AgentResponse::ExecutionCompleted {
+                outcome: smolvm_protocol::ExecutionOutcome::GuestExit { exit_code: 124 },
+                stderr,
+                ..
+            } if stderr.is_empty()
+        ));
+
+        let timed_out = handle_vm_exec_with_result(
+            &[
+                "sh".into(),
+                "-c".into(),
+                "printf partial; sleep 5".into(),
+            ],
+            &[],
+            None,
+            Some(100),
+            None,
+            None,
+            true,
+        );
+        assert!(matches!(
+            timed_out,
+            AgentResponse::ExecutionCompleted {
+                outcome: smolvm_protocol::ExecutionOutcome::TimedOut,
+                stdout,
+                stderr,
+            } if stdout == b"partial" && !stderr.windows(b"timed out".len()).any(|window| window == b"timed out")
+        ));
+    }
+
     // ========================================================================
     // Streaming file-upload session tests
     //
@@ -12384,6 +12755,43 @@ mod pressure_tests {
         let status = read_pressure_dir(missing.to_str().unwrap()).expect("reads");
         assert_eq!(status.io.some_total_us, 7);
         assert_eq!(status.memory.full_total_us, 3);
+    }
+}
+
+#[cfg(test)]
+mod cpu_status_tests {
+    use super::read_cpu_status;
+
+    fn write(contents: &str) -> tempfile::NamedTempFile {
+        use std::io::Write as _;
+        let mut f = tempfile::NamedTempFile::new().expect("temp file");
+        f.write_all(contents.as_bytes()).expect("write");
+        f.flush().expect("flush");
+        f
+    }
+
+    #[test]
+    fn busy_time_excludes_idle_iowait_and_steal() {
+        let f = write("cpu  100 20 30 5000 400 6 7 800 90 10\ncpu0 1 1 1 1 1 1 1 1 1 1\n");
+        let status = read_cpu_status(f.path().to_str().unwrap(), 100).expect("parses");
+        assert_eq!(status.busy_ns, (100 + 20 + 30 + 6 + 7) * 10_000_000);
+    }
+
+    #[test]
+    fn tick_rate_scales_to_nanoseconds_without_overflow() {
+        let f = write("cpu  18446744073709551 0 0 0 0 0 0\n");
+        let status = read_cpu_status(f.path().to_str().unwrap(), 1_000_000).expect("parses");
+        assert_eq!(status.busy_ns, 18_446_744_073_709_551_000);
+        let too_large = write("cpu  18446744073709551615 0 0 0 0 0 0\n");
+        assert!(read_cpu_status(too_large.path().to_str().unwrap(), 100).is_err());
+    }
+
+    #[test]
+    fn malformed_aggregate_lines_fail_instead_of_reporting_zero() {
+        for contents in ["", "cpu0 1 2 3 4 5 6 7\n", "cpu  1 2 3 4 5 6\n", "cpu  1 2 x 4 5 6 7\n", "cpu  18446744073709551615 1 0 0 0 0 0\n"] {
+            let f = write(contents);
+            assert!(read_cpu_status(f.path().to_str().unwrap(), 100).is_err(), "{contents:?}");
+        }
     }
 }
 

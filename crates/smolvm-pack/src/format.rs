@@ -423,6 +423,8 @@ pub struct CheckpointDisk {
 pub struct CheckpointWorkload {
     /// OCI image identity used by the persistent workload.
     pub image: String,
+    /// The image layers live on the captured storage disk rather than a host device.
+    pub packed_image_on_storage: bool,
     /// Container user resolved from the image or supplied by the caller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,

@@ -5,6 +5,7 @@
 
 use crate::format::{PackFooter, SIDECAR_EXTENSION};
 use ring::digest::{Context, SHA256};
+use smolvm_protocol::ByteBudget;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -1002,8 +1003,9 @@ fn with_causes(e: &std::io::Error) -> String {
 struct SafeUnpackLimits {
     /// Max number of tar entries before erroring (inode-flood guard).
     max_entries: u64,
-    /// Max total apparent (header-declared) bytes before erroring
-    /// (disk-exhaustion / decompression-bomb guard).
+    /// Max total effective bytes before erroring (disk-exhaustion /
+    /// decompression-bomb guard). Effective sizes include PAX overrides, so a
+    /// small header cannot hide a large logical extent from this ceiling.
     max_total_bytes: u64,
     /// Regular files with a header size >= this use the sparse-write path.
     sparse_threshold: u64,
@@ -1261,6 +1263,35 @@ fn safe_unpack_skipping<R: Read>(
     skip: &[PathBuf],
     required: &[PathBuf],
 ) -> std::io::Result<UnpackReport> {
+    safe_unpack_skipping_with_budget(
+        archive,
+        dest,
+        limits,
+        checkpoint,
+        owner_xattr,
+        translate_whiteouts,
+        guest_tree,
+        skip,
+        required,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn safe_unpack_skipping_with_budget<R: Read>(
+    archive: &mut tar::Archive<R>,
+    dest: &Path,
+    limits: &SafeUnpackLimits,
+    checkpoint: bool,
+    owner_xattr: bool,
+    translate_whiteouts: bool,
+    guest_tree: bool,
+    skip: &[PathBuf],
+    required: &[PathBuf],
+    budget: Option<&ByteBudget>,
+    only_required: bool,
+) -> std::io::Result<UnpackReport> {
     let mut report = UnpackReport::default();
     let mut remaining: std::collections::HashSet<PathBuf> =
         required.iter().map(|path| normalize_path(path)).collect();
@@ -1282,9 +1313,9 @@ fn safe_unpack_skipping<R: Read>(
         .unwrap_or_else(|_| canonical_dest.clone());
 
     // Bound total work so a hostile layer can't exhaust host disk/inodes across
-    // co-tenants (decompression bomb / entry flood). Counts apparent (header)
-    // sizes and entries; both have generous finite ceilings, overridable via
-    // env for constrained hosts / tests.
+    // co-tenants (decompression bomb / entry flood). Counts effective entry
+    // sizes (PAX overrides included) and entries; both have generous finite
+    // ceilings, overridable via env for constrained hosts / tests.
     let max_entries = limits.max_entries;
     let max_total_bytes = limits.max_total_bytes;
     let mut entry_count: u64 = 0;
@@ -1333,46 +1364,6 @@ fn safe_unpack_skipping<R: Read>(
         }
         let normalized_entry = normalize_path(&entry_path);
         let required_here = remaining.contains(&normalized_entry);
-        if required_here
-            && entry_type != tar::EntryType::Regular
-            && entry_type != tar::EntryType::GNUSparse
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "required checkpoint asset is not a regular file",
-            ));
-        }
-        // RAM is a host runtime input, not a guest filesystem entry. Never
-        // restore the exporting VMM's UID onto this shared cache object.
-        let host_memory =
-            checkpoint && normalize_path(&entry_path) == Path::new("checkpoint/memory.bin");
-        // Disk images are host runtime inputs too. Their archived UID belongs
-        // to the exporting VMM, not to any file inside the guest filesystem.
-        let host_disk =
-            checkpoint && normalize_path(&entry_path).starts_with(Path::new("checkpoint/disks"));
-        let host_runtime = host_memory || host_disk;
-        if host_disk
-            && entry_type != tar::EntryType::Directory
-            && entry_type != tar::EntryType::Regular
-            && entry_type != tar::EntryType::GNUSparse
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "checkpoint disks must be regular files or directories",
-            ));
-        }
-        if host_memory
-            && entry_type != tar::EntryType::Regular
-            && entry_type != tar::EntryType::GNUSparse
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "checkpoint RAM must be a regular file",
-            ));
-        }
-
-        // Enforce the entry-count and total-bytes ceilings (Fix 3): reject an
-        // archive that would flood inodes or exhaust disk before we write it.
         entry_count += 1;
         if entry_count > max_entries {
             return Err(std::io::Error::new(
@@ -1414,6 +1405,51 @@ fn safe_unpack_skipping<R: Read>(
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("tar archive exceeds max total size ({max_total_bytes} bytes)"),
+            ));
+        }
+        if only_required && !required_here {
+            continue;
+        }
+        if required_here
+            && entry_type != tar::EntryType::Regular
+            && entry_type != tar::EntryType::GNUSparse
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "required checkpoint asset is not a regular file",
+            ));
+        }
+        if required_here {
+            if let Some(budget) = budget {
+                budget.reserve(entry.size())?;
+            }
+        }
+        // RAM is a host runtime input, not a guest filesystem entry. Never
+        // restore the exporting VMM's UID onto this shared cache object.
+        let host_memory =
+            checkpoint && normalize_path(&entry_path) == Path::new("checkpoint/memory.bin");
+        // Disk images are host runtime inputs too. Their archived UID belongs
+        // to the exporting VMM, not to any file inside the guest filesystem.
+        let host_disk =
+            checkpoint && normalize_path(&entry_path).starts_with(Path::new("checkpoint/disks"));
+        let host_runtime = host_memory || host_disk;
+        if host_disk
+            && entry_type != tar::EntryType::Directory
+            && entry_type != tar::EntryType::Regular
+            && entry_type != tar::EntryType::GNUSparse
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "checkpoint disks must be regular files or directories",
+            ));
+        }
+        if host_memory
+            && entry_type != tar::EntryType::Regular
+            && entry_type != tar::EntryType::GNUSparse
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "checkpoint RAM must be a regular file",
             ));
         }
 
@@ -4625,7 +4661,38 @@ pub fn extract_verified_checkpoint_sidecar(
     skip: &[PathBuf],
     required: &[PathBuf],
 ) -> std::io::Result<()> {
-    extract_checkpoint_sidecar_checked(sidecar_path, dest, footer, skip, required, false)
+    extract_checkpoint_sidecar_checked(sidecar_path, dest, footer, skip, required, false, None, false)
+}
+
+/// Extract only the listed restore inputs from a verified sidecar under one
+/// cumulative logical-byte allowance.
+pub fn extract_private_raw_checkpoint_sidecar(
+    sidecar_path: &Path,
+    dest: &Path,
+    footer: &PackFooter,
+    required: &[(String, u64)],
+    budget: &ByteBudget,
+) -> std::io::Result<()> {
+    let total = required.iter().try_fold(0u64, |total, (_, size)| {
+        total
+            .checked_add(*size)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "restore size overflow"))
+    })?;
+    budget.ensure_available(total)?;
+    let paths = required
+        .iter()
+        .map(|(path, _)| PathBuf::from(path))
+        .collect::<Vec<_>>();
+    extract_checkpoint_sidecar_checked(
+        sidecar_path,
+        dest,
+        footer,
+        &[],
+        &paths,
+        false,
+        Some(budget),
+        true,
+    )
 }
 
 /// [`extract_verified_checkpoint_sidecar`] for a checkpoint that may gain or
@@ -4640,7 +4707,7 @@ pub fn extract_linked_checkpoint_sidecar(
     skip: &[PathBuf],
     required: &[PathBuf],
 ) -> std::io::Result<()> {
-    extract_checkpoint_sidecar_checked(sidecar_path, dest, footer, skip, required, true)
+    extract_checkpoint_sidecar_checked(sidecar_path, dest, footer, skip, required, true, None, false)
 }
 
 fn extract_checkpoint_sidecar_checked(
@@ -4650,6 +4717,8 @@ fn extract_checkpoint_sidecar_checked(
     skip: &[PathBuf],
     required: &[PathBuf],
     links_may_change: bool,
+    budget: Option<&ByteBudget>,
+    only_required: bool,
 ) -> std::io::Result<()> {
     let mut file = File::open(sidecar_path)?;
     let before = file.metadata()?;
@@ -4666,6 +4735,14 @@ fn extract_checkpoint_sidecar_checked(
     unsafe {
         libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
     }
+    if only_required {
+        if required.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "bounded restore extraction has no required assets",
+            ));
+        }
+    }
     fs::create_dir_all(dest)?;
     let mut reader = ChecksumReader::new(file);
     {
@@ -4674,7 +4751,7 @@ fn extract_checkpoint_sidecar_checked(
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         let mut archive = crate::meta_guard::guarded_archive(decoder);
         let skip: Vec<PathBuf> = skip.iter().map(|path| normalize_path(path)).collect();
-        safe_unpack_skipping(
+        safe_unpack_skipping_with_budget(
             &mut archive,
             dest,
             &SafeUnpackLimits::from_env(),
@@ -4684,6 +4761,8 @@ fn extract_checkpoint_sidecar_checked(
             false,
             &skip,
             required,
+            budget,
+            only_required,
         )?;
     }
     let checked_size = footer
@@ -4900,6 +4979,45 @@ mod resume_extract_tests {
             extract_sidecar_for_agent_hashed(&artifact, &cache, &footer, false, false, None)
                 .unwrap();
         assert_eq!(again, None);
+    }
+
+    #[test]
+    fn private_raw_extract_rejects_budget_before_output_and_accepts_exact_extent() {
+        use std::num::NonZeroU64;
+
+        let temp = tempfile::tempdir().unwrap();
+        let artifact = temp.path().join("pause.smolcheckpoint");
+        let memory = b"logical checkpoint memory";
+        let footer = sidecar_with_memory(&artifact, memory);
+        let required = vec![("checkpoint/memory.bin".to_string(), memory.len() as u64)];
+        let rejected_output = temp.path().join("rejected");
+        let rejected_budget = ByteBudget::new(
+            NonZeroU64::new(memory.len() as u64 - 1).unwrap(),
+        );
+        let rejected = extract_private_raw_checkpoint_sidecar(
+            &artifact,
+            &rejected_output,
+            &footer,
+            &required,
+            &rejected_budget,
+        )
+        .unwrap_err();
+        assert_eq!(rejected.kind(), std::io::ErrorKind::StorageFull);
+        assert!(!rejected_output.exists());
+        assert_eq!(rejected_budget.used(), 0);
+
+        let exact_output = temp.path().join("exact");
+        let exact_budget = ByteBudget::new(NonZeroU64::new(memory.len() as u64).unwrap());
+        extract_private_raw_checkpoint_sidecar(
+            &artifact,
+            &exact_output,
+            &footer,
+            &required,
+            &exact_budget,
+        )
+        .unwrap();
+        assert_eq!(fs::read(exact_output.join("checkpoint/memory.bin")).unwrap(), memory);
+        assert_eq!(exact_budget.used(), memory.len() as u64);
     }
 
     /// A resume extracts its pause while an off-host export links and unlinks
@@ -8471,6 +8589,100 @@ mod tests {
         }
         out.write_all(&vec![0; ((512 - stored % 512) % 512) as usize])?;
         out.write_all(&[0; 1024])
+    }
+
+    #[test]
+    fn private_restore_budget_counts_sparse_logical_extent_before_unpack() {
+        use std::num::NonZeroU64;
+
+        let logical = 32 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        write_sparse_tar(
+            &mut bytes,
+            "checkpoint/memory.bin",
+            &[(0, 512), (logical, 0)],
+            logical,
+        )
+        .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("restore");
+        fs::create_dir(&destination).unwrap();
+        let mut archive = tar::Archive::new(bytes.as_slice());
+        let required = vec![PathBuf::from("checkpoint/memory.bin")];
+        let budget = ByteBudget::new(NonZeroU64::new(1024 * 1024).unwrap());
+        let error = safe_unpack_skipping_with_budget(
+            &mut archive,
+            &destination,
+            &SafeUnpackLimits {
+                max_entries: 8,
+                max_total_bytes: 1024 * 1024,
+                sparse_threshold: 1,
+            },
+            true,
+            false,
+            false,
+            false,
+            &[],
+            &required,
+            Some(&budget),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull, "{error}");
+        assert!(!destination.join("checkpoint/memory.bin").exists());
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn unpack_ceiling_counts_effective_pax_sizes() {
+        // The header declares one byte but PAX declares a thousand. The flood
+        // ceiling must see the effective extent, not the header fiction.
+        let record = b"13 size=1000\n";
+        assert_eq!(record.len(), 13);
+        let mut bytes = Vec::new();
+        let mut extended = tar::Header::new_gnu();
+        extended.set_path("pax").unwrap();
+        extended.set_entry_type(tar::EntryType::XHeader);
+        extended.set_size(record.len() as u64);
+        extended.set_mode(0o600);
+        extended.set_cksum();
+        bytes.extend_from_slice(extended.as_bytes());
+        bytes.extend_from_slice(record);
+        bytes.resize(bytes.len() + (512 - record.len() % 512) % 512, 0);
+        let mut file = tar::Header::new_gnu();
+        file.set_path("f").unwrap();
+        file.set_size(1);
+        file.set_mode(0o644);
+        file.set_cksum();
+        bytes.extend_from_slice(file.as_bytes());
+        bytes.extend_from_slice(&vec![0u8; 1000]);
+        bytes.resize(bytes.len() + (512 - 1000 % 512) % 512, 0);
+        bytes.resize(bytes.len() + 1024, 0);
+
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("restore");
+        fs::create_dir(&destination).unwrap();
+        let mut archive = tar::Archive::new(bytes.as_slice());
+        let error = safe_unpack_skipping_with_budget(
+            &mut archive,
+            &destination,
+            &SafeUnpackLimits {
+                max_entries: 8,
+                max_total_bytes: 500,
+                sparse_threshold: 1024 * 1024,
+            },
+            true,
+            false,
+            false,
+            false,
+            &[],
+            &[],
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("exceeds max total size"), "{error}");
+        assert!(!destination.join("f").exists());
     }
 
     /// Unpack time for a RAM image fragmented into many small data runs.
