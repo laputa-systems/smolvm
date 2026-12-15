@@ -150,6 +150,140 @@ enum DiskAccess {
         storage_gib: Option<u64>,
         overlay_gib: Option<u64>,
     },
+    PrivateRawNew {
+        storage_gib: Option<u64>,
+        overlay_gib: Option<u64>,
+    },
+    PrivateRawExisting {
+        storage_gib: Option<u64>,
+        overlay_gib: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordLaunchAdmission {
+    GuardedExecution,
+    ClaimedNativeScratch,
+    Unrestricted,
+}
+
+fn validate_native_scratch_open(
+    name: &str,
+    claimed_identity: Option<&crate::config::NativeScratchIdentity>,
+) -> Result<Option<crate::native_scratch::ScratchLock>> {
+    if let Some(claim) = claimed_identity {
+        let record = crate::db::SmolvmDb::read_vm_if_exists(name)?;
+        return match record.as_ref().and_then(|record| record.native_scratch.as_ref()) {
+            Some(identity) if identity == claim => crate::native_scratch::validate_allocation(name, claim).map(|()| None),
+            None if record.is_none() => crate::native_scratch::validate_allocation(name, claim).map(|()| None),
+            Some(_) => Err(Error::agent_conflict("open machine", "claimed native scratch identity does not match")),
+            None => Err(Error::agent_conflict("open machine", "scratch identity does not match a claimed machine")),
+        };
+    }
+
+    let lock = crate::native_scratch::acquire_unclaimed_access(name)?;
+    if let Some(record) = crate::db::SmolvmDb::read_vm_if_exists(name)? {
+        crate::native_scratch::require_unclaimed_record(&record, "open machine")?;
+    }
+    Ok(Some(lock))
+}
+
+pub(crate) struct CreatedPrivateRawDataDir {
+    path: PathBuf,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    retained: bool,
+}
+
+impl CreatedPrivateRawDataDir {
+    fn new(path: PathBuf) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+                Error::agent("inspect created private raw machine directory", error.to_string())
+            })?;
+            if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
+                return Err(Error::config(
+                    "create private raw machine",
+                    "created machine data path is not a real directory",
+                ));
+            }
+            Ok(Self {
+                path,
+                device: metadata.dev(),
+                inode: metadata.ino(),
+                retained: false,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err(Error::config(
+                "create private raw machine",
+                "private raw machine creation requires a Unix host",
+            ))
+        }
+    }
+
+    pub(crate) fn retain(mut self) {
+        self.retained = true;
+    }
+
+    pub(crate) fn cleanup(mut self) -> Result<()> {
+        self.remove_if_owned()?;
+        self.retained = true;
+        Ok(())
+    }
+
+    fn remove_if_owned(&self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = match std::fs::symlink_metadata(&self.path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => {
+                    return Err(Error::agent(
+                        "inspect created private raw machine directory",
+                        error.to_string(),
+                    ));
+                }
+            };
+            if !metadata.file_type().is_dir()
+                || metadata.file_type().is_symlink()
+                || metadata.dev() != self.device
+                || metadata.ino() != self.inode
+            {
+                return Err(Error::agent_conflict(
+                    "remove created private raw machine directory",
+                    "machine data path changed after this create reserved it",
+                ));
+            }
+            std::fs::remove_dir_all(&self.path).map_err(|error| {
+                Error::agent("remove created private raw machine directory", error.to_string())
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Err(Error::config(
+                "remove created private raw machine directory",
+                "private raw machine cleanup requires a Unix host",
+            ))
+        }
+    }
+}
+
+impl Drop for CreatedPrivateRawDataDir {
+    fn drop(&mut self) {
+        if !self.retained {
+            if let Err(error) = self.remove_if_owned() {
+                tracing::warn!(path = %self.path.display(), %error, "failed to clean up private raw machine data directory");
+            }
+        }
+    }
 }
 
 fn open_storage_disk_for_manager(
@@ -158,6 +292,12 @@ fn open_storage_disk_for_manager(
     access: DiskAccess,
 ) -> Result<StorageDisk> {
     match (format, access) {
+        (DiskFormat::Qcow2, DiskAccess::PrivateRawNew { .. } | DiskAccess::PrivateRawExisting { .. }) => {
+            Err(Error::config(
+                "open private raw disk",
+                "copy-on-write disk formats are not supported by private-raw-v1",
+            ))
+        }
         (DiskFormat::Qcow2, _) => StorageDisk::open_existing_with_format(path, format),
         (DiskFormat::Raw, DiskAccess::Observe) if path.exists() => {
             StorageDisk::open_existing_with_format(path, format)
@@ -175,6 +315,21 @@ fn open_storage_disk_for_manager(
                 storage_gib.unwrap_or(crate::storage::DEFAULT_STORAGE_SIZE_GIB),
             )
         }
+        (DiskFormat::Raw, DiskAccess::PrivateRawNew { storage_gib, .. }) => {
+            StorageDisk::create_new_raw_at(
+                path,
+                storage_gib.unwrap_or(crate::storage::DEFAULT_STORAGE_SIZE_GIB),
+            )
+        }
+        (DiskFormat::Raw, DiskAccess::PrivateRawExisting { storage_gib, overlay_gib }) => {
+            let (storage_bytes, _) = crate::data::disk::DiskProfile::private_raw_geometry(
+                storage_gib,
+                overlay_gib,
+            )
+            .map_err(|reason| Error::config("validate private raw geometry", reason))?;
+            validate_private_raw_disk(path, storage_bytes)?;
+            StorageDisk::open_existing_with_format(path, DiskFormat::Raw)
+        }
     }
 }
 
@@ -184,6 +339,12 @@ fn open_overlay_disk_for_manager(
     access: DiskAccess,
 ) -> Result<OverlayDisk> {
     match (format, access) {
+        (DiskFormat::Qcow2, DiskAccess::PrivateRawNew { .. } | DiskAccess::PrivateRawExisting { .. }) => {
+            Err(Error::config(
+                "open private raw disk",
+                "copy-on-write disk formats are not supported by private-raw-v1",
+            ))
+        }
         (DiskFormat::Qcow2, _) => OverlayDisk::open_existing_with_format(path, format),
         (DiskFormat::Raw, DiskAccess::Observe) if path.exists() => {
             OverlayDisk::open_existing_with_format(path, format)
@@ -201,7 +362,37 @@ fn open_overlay_disk_for_manager(
                 overlay_gib.unwrap_or(crate::storage::DEFAULT_OVERLAY_SIZE_GIB),
             )
         }
+        (DiskFormat::Raw, DiskAccess::PrivateRawNew { overlay_gib, .. }) => {
+            OverlayDisk::create_new_raw_at(
+                path,
+                overlay_gib.unwrap_or(crate::storage::DEFAULT_OVERLAY_SIZE_GIB),
+            )
+        }
+        (DiskFormat::Raw, DiskAccess::PrivateRawExisting { storage_gib, overlay_gib }) => {
+            let (_, overlay_bytes) = crate::data::disk::DiskProfile::private_raw_geometry(
+                storage_gib,
+                overlay_gib,
+            )
+            .map_err(|reason| Error::config("validate private raw geometry", reason))?;
+            validate_private_raw_disk(path, overlay_bytes)?;
+            OverlayDisk::open_existing_with_format(path, DiskFormat::Raw)
+        }
     }
+}
+
+fn validate_private_raw_disk(path: &Path, expected_bytes: u64) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| Error::agent("inspect private raw disk", error.to_string()))?;
+    if !metadata.file_type().is_file() || metadata.len() != expected_bytes {
+        return Err(Error::config(
+            "validate private raw disk",
+            format!(
+                "{} must be a regular raw file of exactly {expected_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -346,6 +537,8 @@ struct AgentInner {
     state: AgentState,
     /// Child process (if running).
     child: Option<ChildProcess>,
+    supervised_child: Option<SupervisedChild>,
+    native_scratch_supervision: Option<NativeScratchSupervision>,
     /// Currently configured mounts.
     mounts: Vec<HostMount>,
     /// Currently configured port mappings.
@@ -375,6 +568,110 @@ struct AgentInner {
     /// if the process crashes.
     #[cfg(unix)]
     vm_lock_handle: Option<std::fs::File>,
+}
+
+#[derive(Clone)]
+struct NativeScratchSupervision {
+    identity: crate::config::NativeScratchIdentity,
+    launch_id: String,
+    lock_fd: i32,
+}
+
+struct SupervisedChild {
+    child: Option<std::process::Child>,
+    completion: Option<ScratchLaunchCompletion>,
+}
+
+struct ScratchLaunchCompletion {
+    machine_name: String,
+    identity: crate::config::NativeScratchIdentity,
+    launch_id: String,
+}
+
+impl SupervisedChild {
+    fn wait(mut self) -> Result<std::process::ExitStatus> {
+        let status = self.child.as_mut()
+            .ok_or_else(|| Error::agent("wait for supervised native scratch VM", "supervised child is absent"))?
+            .wait()
+            .map_err(|error| Error::agent("wait for supervised native scratch VM", error.to_string()))?;
+        self.child.take();
+        if let Some(completion) = &self.completion {
+            crate::native_scratch::finish_launch(
+                &completion.machine_name,
+                &completion.identity,
+                &completion.launch_id,
+                status.code(),
+            )?;
+        }
+        self.completion.take();
+        Ok(status)
+    }
+
+    fn abort(mut self) -> Result<std::process::ExitStatus> {
+        if let Some(child) = self.child.as_mut() {
+            match child.kill() {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+                Err(error) => return Err(Error::agent("abort supervised native scratch VM", error.to_string())),
+            }
+        }
+        self.wait()
+    }
+}
+
+impl Drop for SupervisedChild {
+    fn drop(&mut self) {
+        let exit_code = if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            child.wait().ok().and_then(|status| status.code())
+        } else {
+            None
+        };
+        self.child.take();
+        if let Some(completion) = self.completion.take() {
+            if let Err(error) = crate::native_scratch::finish_launch(
+                &completion.machine_name,
+                &completion.identity,
+                &completion.launch_id,
+                exit_code,
+            ) {
+                tracing::error!(error = %error, "failed to record supervised native scratch exit");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+struct NativeScratchStartGate {
+    writer: std::os::unix::net::UnixStream,
+    reader_source: std::fs::File,
+    lock_source: std::fs::File,
+}
+
+#[cfg(unix)]
+fn duplicate_fd_for_exec(fd: i32) -> Result<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 10) };
+    if duplicate < 0 {
+        return Err(Error::agent("prepare native scratch supervisor", std::io::Error::last_os_error().to_string()));
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(duplicate) })
+}
+
+#[cfg(unix)]
+fn native_scratch_start_gate(lock_fd: i32) -> Result<NativeScratchStartGate> {
+    use std::os::fd::AsRawFd;
+    let (writer, reader) = std::os::unix::net::UnixStream::pair()
+        .map_err(|error| Error::agent("prepare native scratch supervisor", error.to_string()))?;
+    for stream in [&writer, &reader] {
+        let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFD) };
+        if flags < 0 || unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+            return Err(Error::agent("prepare native scratch supervisor", std::io::Error::last_os_error().to_string()));
+        }
+    }
+    let reader_source = duplicate_fd_for_exec(reader.as_raw_fd())?;
+    let lock_source = duplicate_fd_for_exec(lock_fd)?;
+    Ok(NativeScratchStartGate { writer, reader_source, lock_source })
 }
 
 /// Get the data directory for a named VM.
@@ -2056,6 +2353,81 @@ pub fn ensure_vm_dir(name: &str) -> std::io::Result<PathBuf> {
     ensure_vm_dir_at(&vm_data_dir(name), name)
 }
 
+fn ensure_private_raw_vm_dir_absent_at(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => Err(Error::config(
+            "create private raw machine",
+            format!("machine data path already exists: {}", path.display()),
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::agent("inspect private raw machine data path", error.to_string())),
+    }
+}
+
+fn create_private_raw_vm_dir(name: &str) -> Result<CreatedPrivateRawDataDir> {
+    create_private_raw_vm_dir_at(vm_data_dir(name), name)
+}
+
+fn create_private_raw_vm_dir_at(
+    path: PathBuf,
+    name: &str,
+) -> Result<CreatedPrivateRawDataDir> {
+    ensure_private_raw_vm_dir_absent_at(&path)?;
+    let parent = path.parent().ok_or_else(|| {
+        Error::config("create private raw machine", "machine data path has no parent")
+    })?;
+    std::fs::create_dir_all(parent)
+        .map_err(|error| Error::agent("create machine data parent", error.to_string()))?;
+    std::fs::create_dir(&path).map_err(|error| {
+        Error::agent(
+            "claim private raw machine data path",
+            format!("{}: {error}", path.display()),
+        )
+    })?;
+    let owned = CreatedPrivateRawDataDir::new(path)?;
+    ensure_vm_dir_at(&owned.path, name)
+        .map_err(|error| Error::agent("bind private raw machine data path", error.to_string()))?;
+    Ok(owned)
+}
+
+fn observe_private_raw_vm_dir(name: &str) -> Result<PathBuf> {
+    let path = vm_data_dir(name);
+    let metadata = std::fs::symlink_metadata(&path)
+        .map_err(|error| Error::agent("inspect restored machine data path", error.to_string()))?;
+    if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
+        return Err(Error::config(
+            "open restored private raw machine",
+            "machine data path is not a real directory",
+        ));
+    }
+    ensure_vm_dir_at(&path, name)
+        .map_err(|error| Error::agent("verify restored machine data path", error.to_string()))
+}
+
+fn resolve_disk_image_for_access(
+    dir: &Path,
+    raw_filename: &str,
+    access: DiskAccess,
+) -> Result<(PathBuf, DiskFormat)> {
+    if matches!(access, DiskAccess::PrivateRawNew { .. } | DiskAccess::PrivateRawExisting { .. }) {
+        let qcow2 = dir.join(Path::new(raw_filename).with_extension("qcow2"));
+        match std::fs::symlink_metadata(&qcow2) {
+            Ok(_) => {
+                return Err(Error::config(
+                    "open private raw disk",
+                    format!("copy-on-write disk is not supported: {}", qcow2.display()),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Error::agent("inspect private raw disk", error.to_string()));
+            }
+        }
+        return Ok((dir.join(raw_filename), DiskFormat::Raw));
+    }
+    Ok(resolve_disk_image(dir, raw_filename))
+}
+
 /// The VM data directory for observation: verifies the `name → hash` binding
 /// when the directory exists, and otherwise just returns the path without
 /// creating anything. `machine status` on a name that was never created must
@@ -2163,6 +2535,7 @@ pub struct AgentManager {
     console_log: Option<PathBuf>,
     /// Startup error log path written by the child if machine launch fails before readiness
     startup_error_log: PathBuf,
+    diagnostics_disabled: bool,
     /// Per-VM lock file for cross-process coordination.
     ///
     /// Acquired with flock(LOCK_EX) before spawn and held through PID file
@@ -2250,9 +2623,11 @@ fn enforce_external_interceptor_requirement(
         if endpoint.is_some() && !record.external_interceptor_required {
             // Persist before spawning the VMM. If the caller or boot fails,
             // every later start still requires interception.
-            db.update_reviewed_vm(review, name, |record| {
-                record.external_interceptor_required = true
-            })?;
+            let persist = |record: &mut crate::config::VmRecord| record.external_interceptor_required = true;
+            match &record.native_scratch {
+                Some(identity) => db.update_reviewed_vm_native_scratch(review, name, identity, persist)?,
+                None => db.update_reviewed_vm(review, name, persist)?,
+            };
         }
     }
     Ok(())
@@ -2309,7 +2684,7 @@ impl AgentManager {
         storage_disk: StorageDisk,
         overlay_disk: OverlayDisk,
     ) -> Result<Self> {
-        Self::new_internal(None, rootfs_path.into(), storage_disk, overlay_disk, None)
+        Self::new_internal(None, rootfs_path.into(), storage_disk, overlay_disk, None, false)
     }
 
     /// Create a new agent manager for a named VM.
@@ -2327,6 +2702,7 @@ impl AgentManager {
             storage_disk,
             overlay_disk,
             None,
+            false,
         )
     }
 
@@ -2337,6 +2713,7 @@ impl AgentManager {
         storage_disk: StorageDisk,
         overlay_disk: OverlayDisk,
         review: Option<crate::db::launch_admission::LaunchReview>,
+        diagnostics_disabled: bool,
     ) -> Result<Self> {
         let review = match review {
             Some(review) => review,
@@ -2379,8 +2756,12 @@ impl AgentManager {
         let vsock_socket = smolvm_runtime.join("agent.sock");
         let pid_file = smolvm_runtime.join("agent.pid");
         let config_file = smolvm_runtime.join("agent.config.json");
-        let console_log = Some(smolvm_runtime.join("agent-console.log"));
-        let startup_error_log: PathBuf = smolvm_runtime.join("agent-startup-error.log");
+        let console_log = (!diagnostics_disabled).then(|| smolvm_runtime.join("agent-console.log"));
+        let startup_error_log: PathBuf = if diagnostics_disabled {
+            PathBuf::from("/dev/null")
+        } else {
+            smolvm_runtime.join("agent-startup-error.log")
+        };
         #[cfg(unix)]
         let vm_lock = smolvm_runtime.join("vm.lock");
 
@@ -2396,11 +2777,14 @@ impl AgentManager {
             config_file,
             console_log,
             startup_error_log,
+            diagnostics_disabled,
             #[cfg(unix)]
             vm_lock,
             inner: Arc::new(Mutex::new(AgentInner {
                 state: AgentState::Stopped,
                 child: None,
+                supervised_child: None,
+                native_scratch_supervision: None,
                 mounts: Vec::new(),
                 ports: Vec::new(),
                 resources: VmResources::default(),
@@ -2458,6 +2842,11 @@ impl AgentManager {
     /// Deserialized exports and new records are not startup authority: load the
     /// published record from the database before using this entry point.
     pub fn for_vm_record(record: &crate::config::VmRecord) -> Result<Self> {
+        Self::validate_record_launch(record, RecordLaunchAdmission::Unrestricted)?;
+        Self::open_reviewed_launch(record)
+    }
+
+    fn open_reviewed_launch(record: &crate::config::VmRecord) -> Result<Self> {
         Self::open_with_creation(
             &record.name,
             DiskAccess::Launch {
@@ -2503,6 +2892,146 @@ impl AgentManager {
         )
     }
 
+    pub(crate) fn validate_record_launch(
+        record: &crate::config::VmRecord,
+        admission: RecordLaunchAdmission,
+    ) -> Result<()> {
+        if record.native_scratch.is_some() && admission != RecordLaunchAdmission::ClaimedNativeScratch {
+            return Err(Error::config(
+                "start machine",
+                "claimed native scratch machines require supervised scratch start",
+            ));
+        }
+        if record.disk_profile == Some(crate::data::disk::DiskProfile::PrivateRawV1)
+            && !matches!(admission, RecordLaunchAdmission::GuardedExecution | RecordLaunchAdmission::ClaimedNativeScratch)
+        {
+            return Err(Error::config(
+                "start machine",
+                "private-raw-v1 is available only through guarded no-workload CLI start",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn for_record_launch(
+        record: &crate::config::VmRecord,
+        admission: RecordLaunchAdmission,
+    ) -> Result<Self> {
+        Self::validate_record_launch(record, admission)?;
+        if record.disk_profile == Some(crate::data::disk::DiskProfile::PrivateRawV1) {
+            let (storage_bytes, overlay_bytes) = crate::data::disk::DiskProfile::private_raw_geometry(
+                record.storage_gb,
+                record.overlay_gb,
+            )
+            .map_err(|reason| Error::config("validate private raw template geometry", reason))?;
+            StorageDisk::validate_selected_template_for_size(storage_bytes)?;
+            OverlayDisk::validate_selected_template_for_size(overlay_bytes)?;
+            let claimed_identity = if admission == RecordLaunchAdmission::ClaimedNativeScratch {
+                Some(record.native_scratch.as_ref().ok_or_else(|| {
+                    Error::config("start machine", "scratch identity is absent")
+                })?)
+            } else {
+                None
+            };
+            let (manager, _) = Self::open_disks(
+                &record.name,
+                DiskAccess::PrivateRawExisting {
+                    storage_gib: record.storage_gb,
+                    overlay_gib: record.overlay_gb,
+                },
+                None,
+                Some(crate::db::launch_admission::LaunchReview::from_record(record)?),
+                None,
+                claimed_identity,
+            )?;
+            Ok(manager)
+        } else {
+            Self::open_reviewed_launch(record)
+        }
+    }
+
+    pub(crate) fn for_new_private_raw_vm(
+        name: impl Into<String>,
+        storage_gb: Option<u64>,
+        overlay_gb: Option<u64>,
+    ) -> Result<(Self, CreatedPrivateRawDataDir)> {
+        crate::data::disk::DiskProfile::private_raw_geometry(storage_gb, overlay_gb)
+            .map_err(|reason| Error::config("validate private raw geometry", reason))?;
+        let (manager, owned_dir) = Self::open_disks(
+            name,
+            DiskAccess::PrivateRawNew {
+                storage_gib: storage_gb,
+                overlay_gib: overlay_gb,
+            },
+            None,
+            None,
+            None,
+            None,
+        )?;
+        Ok((
+            manager,
+            owned_dir.ok_or_else(|| {
+                Error::agent("create private raw machine", "owned data directory was not created")
+            })?,
+        ))
+    }
+
+    pub(crate) fn for_claimed_private_raw_vm(
+        name: impl Into<String>,
+        storage_gib: Option<u64>,
+        overlay_gib: Option<u64>,
+        identity: &crate::config::NativeScratchIdentity,
+    ) -> Result<Self> {
+        crate::data::disk::DiskProfile::private_raw_geometry(storage_gib, overlay_gib)
+            .map_err(|reason| Error::config("validate private raw geometry", reason))?;
+        let name = name.into();
+        let path = vm_data_dir(&name);
+        crate::native_scratch::validate_allocation(&name, identity)?;
+        let owned = CreatedPrivateRawDataDir::new(path.clone())?;
+        ensure_vm_dir_at(&path, &name)
+            .map_err(|error| Error::agent("bind claimed private raw machine path", error.to_string()))?;
+        let (manager, mut owned_dir) = Self::open_disks(
+            name,
+            DiskAccess::PrivateRawNew {
+                storage_gib,
+                overlay_gib,
+            },
+            None,
+            None,
+            Some(owned),
+            Some(identity),
+        )?;
+        if let Some(owned_dir) = owned_dir.take() {
+            owned_dir.retain();
+        }
+        Ok(manager)
+    }
+
+    pub(crate) fn for_claimed_existing_private_raw_vm(
+        name: impl Into<String>,
+        storage_gib: Option<u64>,
+        overlay_gib: Option<u64>,
+        identity: &crate::config::NativeScratchIdentity,
+    ) -> Result<Self> {
+        crate::data::disk::DiskProfile::private_raw_geometry(storage_gib, overlay_gib)
+            .map_err(|reason| Error::config("validate private raw geometry", reason))?;
+        let name = name.into();
+        crate::native_scratch::validate_allocation(&name, identity)?;
+        let (manager, owned) = Self::open_disks(
+            name,
+            DiskAccess::PrivateRawExisting {
+                storage_gib,
+                overlay_gib,
+            },
+            None,
+            None,
+            None,
+            Some(identity),
+        )?;
+        drop(owned);
+        Ok(manager)
+    }
+
     fn open(name: impl Into<String>, access: DiskAccess) -> Result<Self> {
         Self::open_with_creation(name, access, None, None)
     }
@@ -2513,6 +3042,18 @@ impl AgentManager {
         creation: Option<&crate::db::VmCreationLease>,
         review: Option<crate::db::launch_admission::LaunchReview>,
     ) -> Result<Self> {
+        let (manager, _) = Self::open_disks(name, access, creation, review, None, None)?;
+        Ok(manager)
+    }
+
+    fn open_disks(
+        name: impl Into<String>,
+        access: DiskAccess,
+        creation: Option<&crate::db::VmCreationLease>,
+        review: Option<crate::db::launch_admission::LaunchReview>,
+        preclaimed_dir: Option<CreatedPrivateRawDataDir>,
+        claimed_identity: Option<&crate::config::NativeScratchIdentity>,
+    ) -> Result<(Self, Option<CreatedPrivateRawDataDir>)> {
         let name = name.into();
         let db = crate::db::SmolvmDb::open()?;
         let review = match review {
@@ -2520,75 +3061,100 @@ impl AgentManager {
             None => crate::db::launch_admission::LaunchReview::capture(&db, Some(&name))?,
         };
         review.check_name(Some(&name))?;
+        let _scratch_access = validate_native_scratch_open(&name, claimed_identity)?;
         review.validate(&db)?;
-        // Launch access may create or grow disks before start_via_subprocess.
-        // Observation remains available while a transfer owns the machine.
-        let _admission = match access {
-            DiskAccess::Launch { .. } if creation.is_some() => None,
-            DiskAccess::Launch { .. } => {
-                Some(crate::db::SmolvmDb::open()?.admit_workload_mutation(Some(&name), &[])?)
-            }
-            DiskAccess::Observe => None,
+
+        let prepares_disks = matches!(
+            access,
+            DiskAccess::Launch { .. } | DiskAccess::PrivateRawNew { .. }
+        );
+        let _admission = if prepares_disks && creation.is_none() {
+            Some(db.admit_workload_mutation(Some(&name), &[])?)
+        } else {
+            None
         };
         let storage_dir = vm_data_dir(&name);
-        // A machine whose storage disk is a mighty volume: attach it and point
-        // the storage path at its device before anything resolves that path.
-        // While the machine is stopped the volume is detached and the path
-        // leads nowhere.
         #[cfg(unix)]
         if matches!(access, DiskAccess::Launch { .. }) {
             crate::mighty_volume::prepare_for_launch(&storage_dir)?;
         }
-        let (storage_path, storage_format) =
-            resolve_disk_image(&storage_dir, crate::storage::STORAGE_DISK_FILENAME);
-        let (overlay_path, overlay_format) =
-            resolve_disk_image(&storage_dir, crate::storage::OVERLAY_DISK_FILENAME);
+        let (storage_path, storage_format) = resolve_disk_image_for_access(
+            &storage_dir,
+            crate::storage::STORAGE_DISK_FILENAME,
+            access,
+        )?;
+        let (overlay_path, overlay_format) = resolve_disk_image_for_access(
+            &storage_dir,
+            crate::storage::OVERLAY_DISK_FILENAME,
+            access,
+        )?;
+        let exclusive_paths = [overlay_path.clone(), storage_dir.join("agent.sock")];
         let _creation_preparation = creation
             .map(|owner| {
                 owner.admit_preparation(&[
                     storage_path.clone(),
-                    overlay_path.clone(),
-                    storage_dir.join("agent.sock"),
+                    exclusive_paths[0].clone(),
+                    exclusive_paths[1].clone(),
                 ])
             })
             .transpose()?;
-        let _preparation = match access {
-            DiskAccess::Launch { .. } if creation.is_none() => {
-                Some(db.reserve_reviewed_vm_preparation(
-                    &review,
-                    Some(&name),
-                    &storage_path,
-                    &[overlay_path.clone(), storage_dir.join("agent.sock")],
-                )?)
-            }
-            _ => None,
+        let _preparation = if prepares_disks && creation.is_none() {
+            Some(db.reserve_reviewed_vm_preparation(
+                &review,
+                Some(&name),
+                &storage_path,
+                &exclusive_paths,
+            )?)
+        } else {
+            None
         };
         let rootfs_path = match access {
             DiskAccess::Launch { .. } => Self::launch_rootfs_path(&name)?,
-            DiskAccess::Observe => Self::default_rootfs_path()?,
+            _ => Self::default_rootfs_path()?,
         };
         // Named VMs get their own storage disk. A launch commits the name→hash
         // binding on first call and detects collisions on subsequent calls
         // (refusing to open a hash dir that belongs to a different name); an
         // observation only verifies an existing binding.
+        let mut owned_dir = preclaimed_dir;
         match access {
-            DiskAccess::Observe => observe_vm_dir(&name)?,
-            DiskAccess::Launch { .. } => ensure_vm_dir(&name)?,
-        };
+            DiskAccess::Observe => { observe_vm_dir(&name)?; }
+            DiskAccess::Launch { .. } => { ensure_vm_dir(&name)?; }
+            DiskAccess::PrivateRawExisting { .. } => { observe_private_raw_vm_dir(&name)?; }
+            DiskAccess::PrivateRawNew { .. } if owned_dir.is_none() => {
+                owned_dir = Some(create_private_raw_vm_dir(&name)?);
+            }
+            DiskAccess::PrivateRawNew { .. } => {}
+        }
 
-        // A fork clone has a `.qcow2` copy-on-write overlay in place of the
-        // `.raw` disk; detect it by file presence (the on-disk file is the
-        // source of truth) and open it as-is rather than creating/formatting.
-        let storage_disk = open_storage_disk_for_manager(&storage_path, storage_format, access)?;
-        let overlay_disk = open_overlay_disk_for_manager(&overlay_path, overlay_format, access)?;
-
-        Self::new_internal(
-            Some(name),
-            rootfs_path,
-            storage_disk,
-            overlay_disk,
-            Some(review),
-        )
+        let result = (|| {
+            let storage_disk = open_storage_disk_for_manager(&storage_path, storage_format, access)?;
+            let overlay_disk = open_overlay_disk_for_manager(&overlay_path, overlay_format, access)?;
+            let diagnostics_disabled = matches!(
+                access,
+                DiskAccess::PrivateRawNew { .. } | DiskAccess::PrivateRawExisting { .. }
+            );
+            Self::new_internal(
+                Some(name.clone()),
+                rootfs_path,
+                storage_disk,
+                overlay_disk,
+                Some(review),
+                diagnostics_disabled,
+            )
+        })();
+        if let Err(error) = result {
+            if let Some(owned_dir) = owned_dir.take() {
+                if let Err(cleanup_error) = owned_dir.cleanup() {
+                    return Err(Error::agent(
+                        "clean failed private raw machine creation",
+                        format!("{error}; cleanup failed: {cleanup_error}"),
+                    ));
+                }
+            }
+            return Err(error);
+        }
+        result.map(|manager| (manager, owned_dir))
     }
 
     /// Open a named VM to observe or reconnect to it: status, list, stop,
@@ -2950,10 +3516,26 @@ impl AgentManager {
     /// The boot process's startup log, as [`Self::read_console_log`] reads
     /// the console: no link followed, its tail only.
     fn read_startup_log(&self) -> Option<String> {
+        if self.diagnostics_disabled {
+            return None;
+        }
         crate::nofollow::read_file_tail(&self.startup_error_log, MAX_CONSOLE_LOG_READ)
             .ok()
             .map(|content| String::from_utf8_lossy(&content).trim().to_string())
             .filter(|content| !content.is_empty())
+    }
+
+    fn boot_failure_reason(&self, exit_code: Option<i32>) -> String {
+        let reason = boot_failure_reason(
+            exit_code,
+            self.read_startup_log().as_deref(),
+            self.read_console_log().as_deref(),
+        );
+        if self.diagnostics_disabled {
+            format!("{reason}; guest boot logs are unavailable under private-raw-v1")
+        } else {
+            reason
+        }
     }
 
     /// Get the storage disk path.
@@ -3151,18 +3733,55 @@ impl AgentManager {
         if exit_code.is_none() && process::is_alive(pid) {
             return None;
         }
-        let log = self.read_startup_log();
-        let console = self.read_console_log();
-        Some(boot_failure_reason(
-            exit_code,
-            log.as_deref(),
-            console.as_deref(),
-        ))
+        Some(self.boot_failure_reason(exit_code))
     }
 
     /// The PID of the VM process this manager spawned, once it has.
     pub fn child_pid(&self) -> Option<i32> {
         self.inner.lock().child.as_ref().map(|c| c.pid())
+    }
+
+    pub(crate) fn configure_native_scratch_supervision(
+        &self,
+        identity: crate::config::NativeScratchIdentity,
+        launch_id: String,
+        lock_fd: i32,
+    ) -> Result<()> {
+        if lock_fd < 0 || !crate::native_scratch::canonical_scratch_id(&launch_id) {
+            return Err(Error::config("supervise native scratch start", "supervisor identity is invalid"));
+        }
+        let mut inner = self.inner.lock();
+        if inner.native_scratch_supervision.is_some() || inner.supervised_child.is_some() {
+            return Err(Error::agent_conflict("supervise native scratch start", "supervisor is already configured"));
+        }
+        inner.native_scratch_supervision = Some(NativeScratchSupervision {
+            identity,
+            launch_id,
+            lock_fd,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn write_native_scratch_start_ready(
+        &self,
+        machine_name: &str,
+        result: &mut std::fs::File,
+    ) -> Result<()> {
+        let supervision = self.inner.lock().native_scratch_supervision.clone()
+            .ok_or_else(|| Error::agent_conflict("supervise native scratch start", "supervisor is not configured"))?;
+        let launch = crate::native_scratch::launch_for_identity(machine_name, &supervision.identity)?;
+        if launch.launch_id != supervision.launch_id || launch.state != crate::native_scratch::LaunchState::Running {
+            return Err(Error::agent_conflict("supervise native scratch start", "launch identity is not ready"));
+        }
+        crate::native_scratch::write_start_ready(result, machine_name, &supervision.identity, &launch)
+    }
+
+    pub(crate) fn wait_native_scratch_supervisor(&self) -> Result<()> {
+        let child = self.inner.lock().supervised_child.take()
+            .ok_or_else(|| Error::agent_conflict("supervise native scratch start", "supervised process handle is absent"))?;
+        let status = child.wait()?;
+        let _ = status;
+        Ok(())
     }
 
     /// Get the VM process ID and its captured start time for verified external cleanup.
@@ -3506,6 +4125,7 @@ impl AgentManager {
         )?;
         if let Some(name) = self.name() {
             if let Some(record) = crate::db::SmolvmDb::open()?.get_vm(name)? {
+                self.validate_native_scratch_supervision(&record, &features)?;
                 if record.paused_checkpoint.is_some() && !features.resume_paused {
                     return Err(Error::agent_conflict(
                         "start machine",
@@ -3835,12 +4455,27 @@ impl AgentManager {
         {
             let storage_disk = &self.storage_disk;
             let overlay_disk = &self.overlay_disk;
-            std::thread::scope(|s| {
+            let (storage_result, overlay_result) = std::thread::scope(|s| {
                 let storage_handle = s.spawn(|| storage_disk.ensure_formatted());
                 let overlay_result = overlay_disk.ensure_formatted();
-                if let Err(e) = storage_handle.join().unwrap_or_else(|_| {
+                let storage_result = storage_handle.join().unwrap_or_else(|_| {
                     Err(crate::Error::storage("format storage", "thread panicked"))
-                }) {
+                });
+                (storage_result, overlay_result)
+            });
+            if std::env::var_os(crate::data::consts::ENV_SMOLVM_TEMPLATE_ROOT).is_some() {
+                match (storage_result, overlay_result) {
+                    (Ok(()), Ok(())) => {}
+                    (Err(error), Ok(())) | (Ok(()), Err(error)) => return Err(error),
+                    (Err(storage), Err(overlay)) => {
+                        return Err(crate::Error::storage(
+                            "format private raw disks",
+                            format!("storage: {storage}; overlay: {overlay}"),
+                        ));
+                    }
+                }
+            } else {
+                if let Err(e) = storage_result {
                     tracing::warn!(
                         error = %e,
                         "failed to pre-format disk on host"
@@ -3852,7 +4487,7 @@ impl AgentManager {
                         "failed to pre-format overlay disk on host"
                     );
                 }
-            });
+            }
         }
 
         self.clear_previous_run_files();
@@ -3865,8 +4500,10 @@ impl AgentManager {
         // Clean up old socket and this VM's stale (per-VM) readiness marker.
         let _ = std::fs::remove_file(&self.vsock_socket);
         let _ = std::fs::remove_file(self.ready_marker_path());
-        // With the files a long previous run rotated aside.
-        let _ = crate::log_rotation::cleanup_logs(&self.startup_error_log);
+        if !self.diagnostics_disabled {
+            // With the files a long previous run rotated aside.
+            let _ = crate::log_rotation::cleanup_logs(&self.startup_error_log);
+        }
         // The egress counter restarts with the VMM; never report the last
         // run's total under the process about to be spawned.
         if let Some(dir) = self.vsock_socket.parent() {
@@ -3900,6 +4537,13 @@ impl AgentManager {
 
     /// Preserve process identity and the launch lock unless teardown succeeds.
     fn abort_failed_launch(&self, pid: i32) -> Result<()> {
+        let supervised = self.inner.lock().supervised_child.take();
+        if let Some(supervised) = supervised {
+            supervised.abort()?;
+            let _ = std::fs::remove_file(&self.pid_file);
+            self.mark_stopped();
+            return Ok(());
+        }
         self.inner.lock().child = Some(ChildProcess::new(pid));
         let identity = match process::process_start_time(pid) {
             Some(start) => format!("{pid}\n{start}"),
@@ -4012,9 +4656,8 @@ impl AgentManager {
     /// like Hypervisor.framework detect the forked multi-threaded state and
     /// abort the child ~2 seconds after boot.
     ///
-    /// This method avoids fork entirely by spawning a fresh `smolvm _boot-vm`
-    /// process via `Command::new()` (which uses `posix_spawn` on macOS).
-    /// The subprocess is single-threaded and runs `krun_start_enter` safely.
+    /// A fresh `smolvm _boot-vm` executable image enters Hypervisor.framework
+    /// after exec, including when an inherited execution descriptor is preserved.
     pub fn start_via_subprocess(
         &self,
         mut mounts: Vec<HostMount>,
@@ -4043,7 +4686,21 @@ impl AgentManager {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         review.validate(&crate::db::SmolvmDb::open()?)?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        if features.execution_lease.is_some() {
+            return Err(Error::config("execution lease", "requires Linux or macOS continuous clocks"));
+        }
         let t_launch = Instant::now();
+
+        let native_scratch_supervision = if let Some(name) = self.name() {
+            let record = crate::db::SmolvmDb::open()?.get_vm(name)?;
+            match record {
+                Some(record) => self.validate_native_scratch_supervision(&record, &features)?,
+                None => None,
+            }
+        } else {
+            None
+        };
 
         // A machine created from a checkpoint carries a private,
         // one-shot restore directory in its data dir. Discover it centrally so
@@ -4145,12 +4802,16 @@ impl AgentManager {
                     || record.gpu_window_mib != gpu_window_mib
                     || record.launched_network_backend != launched_backend
                 {
-                    db.update_reviewed_vm(&review, name, |r| {
+                    let persist = |r: &mut crate::config::VmRecord| {
                         r.agent_rootfs_digest = Some(rootfs_digest.clone());
                         r.agent_rootfs_path = Some(rootfs_path.clone());
                         r.gpu_window_mib = gpu_window_mib;
                         r.launched_network_backend = launched_backend.clone();
-                    })?;
+                    };
+                    match &record.native_scratch {
+                        Some(identity) => db.update_reviewed_vm_native_scratch(&review, name, identity, persist)?,
+                        None => db.update_reviewed_vm(&review, name, persist)?,
+                    };
                 }
                 if record.mediated_egress_required {
                     // A persisted mediated boundary cannot be downgraded by
@@ -4164,10 +4825,14 @@ impl AgentManager {
                     ));
                 }
                 if features.mediated_egress && !record.mediated_egress_required {
-                    db.update_reviewed_vm(&review, name, |record| {
+                    let persist = |record: &mut crate::config::VmRecord| {
                         record.mediated_egress_required = true;
                         record.external_interceptor_required = true;
-                    })?;
+                    };
+                    match &record.native_scratch {
+                        Some(identity) => db.update_reviewed_vm_native_scratch(&review, name, identity, persist)?,
+                        None => db.update_reviewed_vm(&review, name, persist)?,
+                    };
                 }
                 if features.mediated_egress {
                     if let Some(parent) = record.golden.as_deref() {
@@ -4639,6 +5304,17 @@ impl AgentManager {
                         e.to_string(),
                     )
                 })?;
+                if let Some(supervision) = native_scratch_supervision.as_ref() {
+                    let name = self.name().ok_or_else(|| {
+                        Error::agent("begin native scratch owner transfer", "supervised machine name is absent")
+                    })?;
+                    crate::native_scratch::begin_payload_owner_transfer(
+                        name,
+                        &supervision.identity,
+                        uid,
+                        gid,
+                    )?;
+                }
                 // Kept from the machine's user: the read-only restore input,
                 // and the host's own ssh identity for the machine (host and
                 // client keys only this host uses; it refuses them once they
@@ -4653,6 +5329,17 @@ impl AgentManager {
                     ],
                 )
                 .map_err(|e| Error::agent("chown vm data dir for uid drop", e.to_string()))?;
+                if let Some(supervision) = native_scratch_supervision.as_ref() {
+                    let name = self.name().ok_or_else(|| {
+                        Error::agent("record native scratch owner", "supervised machine name is absent")
+                    })?;
+                    crate::native_scratch::record_payload_owner(
+                        name,
+                        &supervision.identity,
+                        uid,
+                        gid,
+                    )?;
+                }
                 // A node volume the machine mounts is the machine's: hand it to
                 // the uid that writes it, private to that uid.
                 #[cfg(target_os = "linux")]
@@ -4860,6 +5547,20 @@ impl AgentManager {
         let boot_exe =
             vm_boot_executable().map_err(|e| Error::agent("find smolvm binary", e.to_string()))?;
         let mut cmd = std::process::Command::new(&boot_exe);
+        #[cfg(unix)]
+        let mut scratch_gate = native_scratch_supervision
+            .as_ref()
+            .map(|supervision| native_scratch_start_gate(supervision.lock_fd))
+            .transpose()?;
+        #[cfg(not(unix))]
+        if native_scratch_supervision.is_some() {
+            return Err(Error::config("supervise native scratch start", "managed scratch requires a Unix host"));
+        }
+        if native_scratch_supervision.is_some() {
+            cmd.env("SMOLVM_NATIVE_SCRATCH_SUPERVISED", "1");
+        } else {
+            cmd.env_remove("SMOLVM_NATIVE_SCRATCH_SUPERVISED");
+        }
         if let Some(service) = crate::network::launch::guest_host_service()
             .map_err(|reason| Error::config("configure guest rollout ingress", reason))?
         {
@@ -4914,6 +5615,15 @@ impl AgentManager {
                 Some(value) => cmd.env(var, value.as_str()),
                 None => cmd.env_remove(var),
             };
+        }
+        match features.execution_lease {
+            Some(lease) => {
+                cmd.env("SMOLVM_EXECUTION_WINDOW_MS", lease.window_ms.to_string())
+                    .env("SMOLVM_EXECUTION_LIMIT_MS", lease.limit_ms.to_string());
+            }
+            None => {
+                cmd.env_remove("SMOLVM_EXECUTION_WINDOW_MS").env_remove("SMOLVM_EXECUTION_LIMIT_MS");
+            }
         }
         cmd.arg("_boot-vm-owned")
             .arg(&config_path)
@@ -5003,6 +5713,31 @@ impl AgentManager {
             } else {
                 cmd.process_group(0);
             }
+            if features.execution_lease.is_some() || scratch_gate.is_some() {
+                let lease_fd = features.execution_lease.is_some();
+                let gate_fd = scratch_gate.as_ref().map(|gate| {
+                    use std::os::fd::AsRawFd;
+                    (gate.reader_source.as_raw_fd(), gate.lock_source.as_raw_fd())
+                });
+                // SAFETY: the parent keeps the source descriptors live through spawn.
+                // The child touches only descriptors using async-signal-safe syscalls.
+                unsafe {
+                    cmd.pre_exec(move || {
+                        if lease_fd {
+                            let flags = libc::fcntl(3, libc::F_GETFD);
+                            if flags < 0 || libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                        }
+                        if let Some((read_source, lock_source)) = gate_fd {
+                            if libc::dup2(read_source, 5) < 0 || libc::dup2(lock_source, 6) < 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                        }
+                        Ok(())
+                    });
+                }
+            }
         }
         // Windows analogue: detach the VM from the launching process's console so
         // it survives that shell closing (a closing console delivers
@@ -5042,13 +5777,48 @@ impl AgentManager {
             process::record_vm_uid_launch(&registry, uid, child_pid);
             drop(launch_guard);
         }
-        // Register the detached VM PID for the serve supervisor's selective
-        // reaper. The boot subprocess owns its process group and is never
-        // `wait()`ed, so it would zombie on exit; the supervisor tick reaps it.
-        // (In non-serve callers without a supervisor this is a harmless no-op —
-        // the sweep is only driven from serve.) The `child` handle drops without
-        // waiting (Rust `Child::drop` is a no-op), leaving the PID for the sweep.
-        crate::process::register_vm_child(child_pid, self.name().map(vm_data_dir));
+        #[cfg(unix)]
+        if let Some(supervision) = native_scratch_supervision.as_ref() {
+            use std::io::Write;
+            let birth = match crate::process::process_start_time(child_pid) {
+                Some(birth) => birth,
+                None => {
+                    let mut child = child;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Error::agent("supervise native scratch start", "spawned VMM birth identity is unavailable"));
+                }
+            };
+            self.inner.lock().supervised_child = Some(SupervisedChild {
+                child: Some(child),
+                completion: Some(ScratchLaunchCompletion {
+                    machine_name: self.name().unwrap_or_default().to_owned(),
+                    identity: supervision.identity.clone(),
+                    launch_id: supervision.launch_id.clone(),
+                }),
+            });
+            crate::native_scratch::publish_spawned_launch(
+                self.name().ok_or_else(|| Error::agent("supervise native scratch start", "machine name is absent"))?,
+                &supervision.identity,
+                &supervision.launch_id,
+                child_pid as u32,
+                birth,
+            )?;
+            let gate = scratch_gate.as_mut()
+                .ok_or_else(|| Error::agent("supervise native scratch start", "start gate is absent"))?;
+            gate.writer.write_all(&[1])
+                .and_then(|_| gate.writer.flush())
+                .map_err(|error| Error::agent("release native scratch start gate", error.to_string()))?;
+            drop(scratch_gate.take());
+        } else {
+            crate::process::register_vm_child(child_pid, self.name().map(vm_data_dir));
+            drop(child);
+        }
+        #[cfg(not(unix))]
+        {
+            crate::process::register_vm_child(child_pid, self.name().map(vm_data_dir));
+            drop(child);
+        }
         // The layers lease names this launcher; hand it to the VMM so it ends
         // with the VM rather than with a long-lived `serve`. macOS only.
         if let Some(layers) = leased_layers.as_deref() {
@@ -5183,6 +5953,35 @@ impl AgentManager {
             Err(e) => {
                 tracing::warn!(error = %e, "the guest could not take the credential CAs its bindings need")
             }
+        }
+    }
+
+    fn validate_native_scratch_supervision(
+        &self,
+        record: &crate::config::VmRecord,
+        features: &launcher::LaunchFeatures,
+    ) -> Result<Option<NativeScratchSupervision>> {
+        let supervision = self.inner.lock().native_scratch_supervision.clone();
+        match (&record.native_scratch, supervision) {
+            (None, None) => Ok(None),
+            (Some(identity), Some(supervision))
+                if identity == &supervision.identity
+                    && features.execution_lease.is_some()
+                    && !features.forkable
+                    && (!record.forkable_on_start()
+                        || crate::portable_checkpoint::pending_dir(&vm_data_dir(&record.name)).is_some())
+                    && record.disk_profile == Some(crate::data::disk::DiskProfile::PrivateRawV1) =>
+            {
+                Ok(Some(supervision))
+            }
+            (Some(_), _) => Err(Error::config(
+                "start machine",
+                "claimed native scratch machines require the matching guarded supervisor",
+            )),
+            (None, Some(_)) => Err(Error::config(
+                "start machine",
+                "scratch supervisor does not match the machine record",
+            )),
         }
     }
 
@@ -5825,6 +6624,13 @@ impl AgentManager {
         stop_timeout: Option<Duration>,
     ) -> Result<()> {
         operation.validate_manager(self)?;
+        if let Some(name) = self.name() {
+            if crate::db::SmolvmDb::open()?.get_vm(name)?.is_some_and(|record| record.native_scratch.is_some())
+                && self.inner.lock().native_scratch_supervision.is_none()
+            {
+                return Err(Error::config("stop machine", "claimed native scratch machines are stopped through lease revocation and exact scratch release"));
+            }
+        }
         let state = {
             let inner = self.inner.lock();
             inner.state
@@ -5969,11 +6775,9 @@ impl AgentManager {
                     if let Some(ref mut child) = inner.child {
                         if !child.is_running() {
                             let exit_code = child.exit_code();
-                            let log = self.read_startup_log();
-                            let console = self.read_console_log();
                             return Err(Error::agent(
                                 "monitor agent",
-                                boot_failure_reason(exit_code, log.as_deref(), console.as_deref()),
+                                self.boot_failure_reason(exit_code),
                             ));
                         }
                     }
@@ -6061,11 +6865,9 @@ impl AgentManager {
                 if let Some(ref mut child) = inner.child {
                     if !child.is_running() {
                         let exit_code = child.exit_code();
-                        let log = self.read_startup_log();
-                        let console = self.read_console_log();
                         return Err(Error::agent(
                             "monitor agent",
-                            boot_failure_reason(exit_code, log.as_deref(), console.as_deref()),
+                            self.boot_failure_reason(exit_code),
                         ));
                     }
                 }
@@ -6596,6 +7398,91 @@ mod tests {
         );
         record.dns_filter_hosts = None;
         assert_eq!(super::live_allowed_cidrs(&record), ["10.0.0.0/8"]);
+    }
+
+    #[test]
+    fn private_raw_resolution_rejects_a_copy_on_write_disk() {
+        let temp = tempfile::tempdir().unwrap();
+        let qcow = temp.path().join(crate::storage::OVERLAY_DISK_FILENAME).with_extension("qcow2");
+        std::fs::write(&qcow, b"qcow").unwrap();
+        let access = super::DiskAccess::PrivateRawExisting {
+            storage_gib: Some(1),
+            overlay_gib: Some(1),
+        };
+        assert!(super::resolve_disk_image_for_access(
+            temp.path(),
+            crate::storage::OVERLAY_DISK_FILENAME,
+            access,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn private_raw_existing_disk_requires_exact_regular_file_extent() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(crate::storage::STORAGE_DISK_FILENAME);
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(16).unwrap();
+        assert!(super::validate_private_raw_disk(&path, 16).is_ok());
+        assert!(super::validate_private_raw_disk(&path, 32).is_err());
+    }
+
+    #[test]
+    fn private_raw_directory_claim_preserves_unowned_paths_and_cleans_owned_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("machine-data");
+        std::fs::create_dir(&path).unwrap();
+        let marker = path.join("keep");
+        std::fs::write(&marker, b"unowned").unwrap();
+        assert!(super::create_private_raw_vm_dir_at(path.clone(), "worker").is_err());
+        assert_eq!(std::fs::read(&marker).unwrap(), b"unowned");
+
+        std::fs::remove_dir_all(&path).unwrap();
+        let owned = super::create_private_raw_vm_dir_at(path.clone(), "worker").unwrap();
+        let marker = path.join("owned");
+        std::fs::write(&marker, b"owned").unwrap();
+        owned.cleanup().unwrap();
+        assert!(!path.exists());
+
+        let owned = super::create_private_raw_vm_dir_at(path.clone(), "worker").unwrap();
+        let displaced = temp.path().join("displaced");
+        std::fs::rename(&path, &displaced).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let replacement = path.join("replacement");
+        std::fs::write(&replacement, b"preserve").unwrap();
+        assert!(owned.cleanup().is_err());
+        assert_eq!(std::fs::read(&replacement).unwrap(), b"preserve");
+    }
+
+    #[test]
+    fn private_raw_new_disk_access_creates_exact_raw_extents() {
+        let temp = tempfile::tempdir().unwrap();
+        let access = super::DiskAccess::PrivateRawNew {
+            storage_gib: Some(1),
+            overlay_gib: Some(1),
+        };
+        let storage = temp.path().join(crate::storage::STORAGE_DISK_FILENAME);
+        let overlay = temp.path().join(crate::storage::OVERLAY_DISK_FILENAME);
+        super::open_storage_disk_for_manager(&storage, super::DiskFormat::Raw, access).unwrap();
+        super::open_overlay_disk_for_manager(&overlay, super::DiskFormat::Raw, access).unwrap();
+        assert_eq!(std::fs::metadata(storage).unwrap().len(), 1 << 30);
+        assert_eq!(std::fs::metadata(overlay).unwrap().len(), 1 << 30);
+    }
+
+    #[test]
+    fn private_raw_records_reject_unrestricted_record_launches() {
+        let mut record = crate::config::VmRecord::new("worker".into(), 1, 512, vec![], vec![], true);
+        record.disk_profile = Some(crate::data::disk::DiskProfile::PrivateRawV1);
+        assert!(super::AgentManager::validate_record_launch(
+            &record,
+            super::RecordLaunchAdmission::Unrestricted,
+        )
+        .is_err());
+        assert!(super::AgentManager::validate_record_launch(
+            &record,
+            super::RecordLaunchAdmission::GuardedExecution,
+        )
+        .is_ok());
     }
 
     #[test]

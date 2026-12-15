@@ -162,6 +162,7 @@ pub struct KrunFunctions {
     /// Retrieve guest RAM regions (`gpa_start, host_va, len` triples) for
     /// zero-copy CUDA transfers. `None` on libkrun builds that predate the API.
     pub get_guest_ram: Option<unsafe extern "C" fn(u32, *mut u64, u32, *mut u64) -> i32>,
+    pub set_execution_admission: Option<unsafe extern "C" fn(u32, Option<unsafe extern "C" fn(*const libc::c_void, *const u8, *mut u64) -> i32>, *const libc::c_void) -> i32>,
     /// Register a Unix control socket for the VM (pause/resume/checkpoint/restore).
     pub set_control_socket: Option<unsafe extern "C" fn(u32, *const libc::c_char) -> i32>,
     /// Route every TSI guest DNS query to a host forwarder on loopback.
@@ -271,6 +272,7 @@ impl KrunFunctions {
         let set_display_backend = load_optional_sym!("krun_set_display_backend");
         let add_input_device = load_optional_sym!("krun_add_input_device");
         let get_guest_ram = load_optional_sym!("krun_get_guest_ram");
+        let set_execution_admission = load_optional_sym!("krun_set_execution_admission");
         let set_control_socket = load_optional_sym!("krun_set_control_socket");
         let set_dns_forwarder = load_optional_sym!("krun_set_dns_forwarder");
         let set_snapshot = load_optional_sym!("krun_set_snapshot");
@@ -314,6 +316,7 @@ impl KrunFunctions {
             set_display_backend,
             add_input_device,
             get_guest_ram,
+            set_execution_admission,
             set_control_socket,
             set_dns_forwarder,
             set_snapshot,
@@ -426,6 +429,27 @@ impl KrunFunctions {
         unsafe { (self.add_virtio_console_default)(ctx, null_fd, out_fd, out_fd) }
     }
 
+    /// Attach the guest console with output sunk to the null device, for VMs
+    /// that keep no console log. Snapshot restore matches saved devices by
+    /// type, so the console transport must exist even when diagnostics are
+    /// off; nothing is written anywhere.
+    ///
+    /// Returns libkrun's rc, or a negative value if the null device can't be
+    /// opened.
+    ///
+    /// # Safety
+    /// `ctx` must be a valid libkrun context that has not yet been started.
+    #[cfg(unix)]
+    pub unsafe fn console_output_to_null(&self, ctx: u32) -> i32 {
+        use std::os::fd::IntoRawFd;
+        let Ok(out) = std::fs::OpenOptions::new().append(true).open("/dev/null") else {
+            return -1;
+        };
+        let out_fd = out.into_raw_fd();
+        let null_fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+        unsafe { (self.add_virtio_console_default)(ctx, null_fd, out_fd, out_fd) }
+    }
+
     /// Redirect the guest console output to `path` on Windows, where libkrun
     /// takes handles instead of file descriptors.
     ///
@@ -452,6 +476,27 @@ impl KrunFunctions {
         };
         // Console input comes from the null device (the agent talks over vsock,
         // not the console); output and stderr both go to the log file.
+        let Ok(null) = std::fs::OpenOptions::new().read(true).open("NUL") else {
+            return -1;
+        };
+
+        let out_handle = out.into_raw_handle();
+        let null_handle = null.into_raw_handle();
+        unsafe { (self.add_virtio_console_default)(ctx, null_handle, out_handle, out_handle) }
+    }
+
+    /// Attach the guest console with output sunk to the null device on
+    /// Windows, where libkrun takes handles instead of file descriptors.
+    ///
+    /// # Safety
+    /// `ctx` must be a valid libkrun context that has not yet been started.
+    #[cfg(windows)]
+    pub unsafe fn console_output_to_null(&self, ctx: u32) -> i32 {
+        use std::os::windows::io::IntoRawHandle;
+
+        let Ok(out) = std::fs::OpenOptions::new().append(true).open("NUL") else {
+            return -1;
+        };
         let Ok(null) = std::fs::OpenOptions::new().read(true).open("NUL") else {
             return -1;
         };

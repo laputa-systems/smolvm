@@ -1,12 +1,12 @@
 //! Cancellation-aware initial interactive frame exchange, before the writer starts.
-use crate::platform::uds::UdsStream;
+use crate::execution_lease::AgentStream;
 use std::io;
 #[cfg(unix)]
 use std::io::{Read, Write};
 
 #[cfg(unix)]
 pub(super) fn exchange(
-    stream: &mut UdsStream,
+    stream: &mut AgentStream,
     request: &[u8],
     cancellation_fd: std::os::fd::RawFd,
     cancelled: impl Fn() -> bool,
@@ -142,7 +142,7 @@ pub(super) fn exchange(
 
 #[cfg(not(unix))]
 pub(super) fn exchange(
-    _: &mut UdsStream,
+    _: &mut AgentStream,
     _: &[u8],
     _: i64,
     _: impl Fn() -> bool,
@@ -166,12 +166,12 @@ mod tests {
         time::Duration,
     };
     fn cancel_during_start(fragment: &[u8], large_request: bool) {
-        let (mut client, mut guest) = UdsStream::pair().unwrap();
+        let (mut client, mut guest) = AgentStream::pair().unwrap();
         client.as_socket().set_send_buffer_size(4096).unwrap();
         guest
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let (mut wake, notification) = UdsStream::pair().unwrap();
+        let (mut wake, notification) = AgentStream::pair().unwrap();
         wake.write_all(b"queued-input-wakeup").unwrap();
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = cancelled.clone();

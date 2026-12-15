@@ -34,19 +34,15 @@ use crate::agent::{AgentClient, AgentManager};
 use crate::config::{RecordState, VmRecord};
 use crate::db::SmolvmDb;
 
-/// Compute the resolved state for a VM record. May perform a single
-/// short-timeout vsock ping; all other paths are stat-only.
-///
-/// `name` is the machine name (used to locate the agent socket).
-/// Pings use a 250 ms timeout — long enough to tolerate a busy host
-/// but short enough that a `machine list` over a handful of stale
-/// records doesn't take seconds.
+/// Resolve unclaimed VM state from process liveness and agent reachability.
+/// Claimed native scratch records return their persisted lifecycle state;
+/// scratch inspection owns exact launch-process reporting for those records.
 pub fn resolve_state(name: &str, record: &VmRecord) -> RecordState {
     // Unreachable is a previous observation, not permission to kill a VM.
     // In particular, a command can arrive after the child publishes its PID
     // but before the guest agent is ready. Probe again before recovery so a
     // now-responsive guest gets an orderly shutdown and can flush its disks.
-    if !matches!(
+    if record.native_scratch.is_some() || !matches!(
         record.state,
         RecordState::Running | RecordState::Unreachable
     ) {
@@ -184,6 +180,7 @@ fn recover_unreachable_machine_with(
     db: &SmolvmDb,
     stop: impl FnOnce(i32) -> crate::Result<crate::process::VmStop>,
 ) -> crate::Result<()> {
+    crate::native_scratch::require_unclaimed_record(record, "recover unreachable machine")?;
     // Retain the caller's review across a potentially slow process teardown.
     // A transfer must refuse recovery before even the stop marker is written.
     let ownership = db.reserve_vm_recovery(record)?;
@@ -397,6 +394,21 @@ mod tests {
             let resolved = resolve_state("does-not-exist", &r);
             assert_eq!(resolved, s, "state {:?} should pass through", s);
         }
+    }
+
+    #[test]
+    fn claimed_running_record_keeps_state_for_checkpoint_admission() {
+        let mut r = record(RecordState::Running, None);
+        r.native_scratch = Some(crate::config::NativeScratchIdentity {
+            scratch_id: "a3fd0c22-8e79-4e0b-a2cc-0c89e7397c4a".into(),
+            incarnation: "1".into(),
+            plan_digest: format!("sha256:{}", "a".repeat(64)),
+        });
+
+        let resolved = resolve_state("no-agent-for-claimed-record", &r);
+
+        assert_eq!(resolved, RecordState::Running);
+        assert_eq!(r.state, RecordState::Running);
     }
 
     #[test]
