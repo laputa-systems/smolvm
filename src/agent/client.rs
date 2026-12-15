@@ -3105,6 +3105,7 @@ impl AgentClient {
             env: config.env,
             workdir: config.workdir,
             user: config.user,
+            workload_user: config.workload_user,
             mounts: config.mounts,
             timeout_ms: config.timeout.map(|duration| duration.as_millis() as u64),
             interactive: false,
@@ -3704,7 +3705,7 @@ impl AgentClient {
         mut session: smolvm_protocol::interactive_control::Session,
         input: InteractiveInputReceiver,
         on_started: S,
-        on_output: F,
+        mut on_output: F,
     ) -> Result<i32>
     where
         S: FnOnce(),
@@ -3715,10 +3716,14 @@ impl AgentClient {
             AgentRequest::VmExecControlled { session },
             input,
             on_started,
-            on_output,
+            move |output| {
+                on_output(output);
+                Ok(())
+            },
             "controlled vm exec",
             POLL_TIMEOUT_MS,
         )
+        .map(InteractiveSessionOutcome::legacy_exit_code)
     }
 
     /// Signal or resize a session. Connect a separate client so blocked session
