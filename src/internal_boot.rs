@@ -150,6 +150,33 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
     crate::ssh::ownership::register_boot().map_err(|error| {
         crate::Error::agent("register SSH startup ownership", error.to_string())
     })?;
+    #[cfg(unix)]
+    let native_scratch_supervised = std::env::var_os("SMOLVM_NATIVE_SCRATCH_SUPERVISED")
+        .as_deref()
+        == Some(std::ffi::OsStr::new("1"));
+    #[cfg(unix)]
+    if native_scratch_supervised {
+        let mut permit = [0u8; 1];
+        loop {
+            // SAFETY: the read can write at most the length of the live permit buffer.
+            let read = unsafe { libc::read(5, permit.as_mut_ptr().cast(), permit.len()) };
+            if read == 1 {
+                break;
+            }
+            if read == 0 {
+                return Err(crate::Error::agent("native scratch start gate", "supervisor exited before publishing launch identity"));
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(crate::Error::agent("native scratch start gate", error.to_string()));
+            }
+        }
+        if permit[0] != 1 {
+            return Err(crate::Error::agent("native scratch start gate", "supervisor permit is invalid"));
+        }
+        // SAFETY: the supervisor gave this process fd 5 for the one-shot start gate.
+        unsafe { libc::close(5) };
+    }
 
     // --- Parent-death watchdog ---------------------------------------------
     // This VMM (`smol-vmm _boot-vm`) is always spawned by an embedding parent:
@@ -296,7 +323,20 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
     // Without this, the subprocess holds database locks, network sockets, etc.
     // that can interfere with libkrun's operation. Keep stdin/stdout/stderr (0-2)
     // which now point to /dev/null.
-    crate::process::close_inherited_fds_from(3);
+    let execution_guard_requested = std::env::var_os("SMOLVM_EXECUTION_WINDOW_MS").is_some()
+        || std::env::var_os("SMOLVM_EXECUTION_LIMIT_MS").is_some();
+    #[cfg(unix)]
+    if native_scratch_supervised {
+        // SAFETY: the supervisor reserves fd 4 during the launch handoff.
+        unsafe { libc::close(4) };
+        crate::process::close_inherited_fds_from(7);
+    } else {
+        crate::process::close_inherited_fds_from(if execution_guard_requested { 4 } else { 3 });
+    }
+    #[cfg(not(unix))]
+    crate::process::close_inherited_fds_from(if execution_guard_requested { 4 } else { 3 });
+    #[cfg(unix)]
+    let _execution_guard = crate::execution_lease::install_from_environment()?;
 
     // Never accept an inherited descriptor number from the launching environment.
     std::env::remove_var("SMOLVM_READONLY_RESTORE_FD");

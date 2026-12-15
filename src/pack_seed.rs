@@ -8,42 +8,37 @@ pub fn try_seed(
     sidecar: &Path,
     storage_gib: Option<u64>,
 ) -> crate::Result<Option<u64>> {
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
         if std::env::var("SMOLVM_PACK_STORAGE_SEEDS").as_deref() == Ok("off") {
             return Ok(None);
         }
         imp::seed(name, sidecar, storage_gib)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(unix))]
     {
         let _ = (name, sidecar, storage_gib);
         Ok(None)
     }
 }
 
-#[cfg(any(target_os = "macos", all(test, unix)))]
+#[cfg(unix)]
 mod imp {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, BufReader, Read, Seek, SeekFrom};
-    #[cfg(target_os = "macos")]
     use std::os::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::{MetadataExt, PermissionsExt},
     };
-    use std::path::Path;
-    #[cfg(target_os = "macos")]
-    use std::{path::PathBuf, time::Duration};
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     use serde::{Deserialize, Serialize};
     use sha2::{Digest, Sha256};
-    use smolvm_pack::format::PackManifest;
-    #[cfg(target_os = "macos")]
-    use smolvm_pack::format::PackMode;
+    use smolvm_pack::format::{PackManifest, PackMode};
     use smolvm_protocol::normalize_image_ref;
 
-    #[cfg(target_os = "macos")]
     use crate::agent::{AgentManager, LaunchFeatures, VmResources};
     use crate::{Error, Result};
 
@@ -91,7 +86,6 @@ mod imp {
         PackManifest::from_json(&bytes).map_err(fail)
     }
 
-    #[cfg(target_os = "macos")]
     fn extract_layers(file: &mut File, output: &Path, manifest: &PackManifest) -> Result<()> {
         let footer = smolvm_pack::packer::read_footer_from_file(file).map_err(fail)?;
         file.seek(SeekFrom::Start(0)).map_err(fail)?;
@@ -293,13 +287,11 @@ mod imp {
         ])
     }
 
-    #[cfg(target_os = "macos")]
     struct Builder {
         manager: AgentManager,
         dir: PathBuf,
     }
 
-    #[cfg(target_os = "macos")]
     impl Drop for Builder {
         fn drop(&mut self) {
             self.manager.kill_and_wait(Duration::from_secs(5));
@@ -310,6 +302,24 @@ mod imp {
     }
 
     #[cfg(target_os = "macos")]
+    fn builder_features(layers: &Path, _builder_dir: &Path) -> LaunchFeatures {
+        LaunchFeatures {
+            packed_layers_dir: Some(layers.to_path_buf()),
+            watch_parent: Some(true),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn builder_features(layers: &Path, builder_dir: &Path) -> LaunchFeatures {
+        LaunchFeatures {
+            packed_layers_dir: Some(builder_dir.join("packed_layers")),
+            pack_idmap_source: Some(layers.to_path_buf()),
+            watch_parent: Some(true),
+            ..Default::default()
+        }
+    }
+
     fn prepare(
         layers: &Path,
         destination: &Path,
@@ -340,11 +350,7 @@ mod imp {
                 overlay_gib: Some(1),
                 ..Default::default()
             },
-            LaunchFeatures {
-                packed_layers_dir: Some(layers.to_path_buf()),
-                watch_parent: Some(true),
-                ..Default::default()
-            },
+            builder_features(layers, &builder.dir),
         )?;
         let mut client = builder.manager.connect()?;
         let ids = layer_ids(manifest)?;
@@ -373,9 +379,7 @@ mod imp {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
     struct Lock(File);
-    #[cfg(target_os = "macos")]
     impl Lock {
         fn new(path: &Path, operation: i32) -> Result<Self> {
             let file = OpenOptions::new()
@@ -395,7 +399,6 @@ mod imp {
             }
         }
     }
-    #[cfg(target_os = "macos")]
     impl Drop for Lock {
         fn drop(&mut self) {
             unsafe {
@@ -429,7 +432,6 @@ mod imp {
         })
     }
 
-    #[cfg(target_os = "macos")]
     fn identity(metadata: &fs::Metadata) -> [u64; 7] {
         [
             metadata.dev(),
@@ -442,7 +444,6 @@ mod imp {
         ]
     }
 
-    #[cfg(target_os = "macos")]
     fn artifact_digest(file: &mut File, root: &Path) -> Result<String> {
         let before = identity(&file.metadata().map_err(fail)?);
         let key = hex::encode(ring::digest::digest(
@@ -483,7 +484,6 @@ mod imp {
         Ok(digest)
     }
 
-    #[cfg(target_os = "macos")]
     fn require_space(root: &Path, bytes: u64) -> Result<()> {
         use std::os::unix::ffi::OsStrExt;
         let path = std::ffi::CString::new(root.as_os_str().as_bytes()).map_err(fail)?;
@@ -514,7 +514,6 @@ mod imp {
             && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     }
 
-    #[cfg(target_os = "macos")]
     fn reap_abandoned(root: &Path) -> Result<()> {
         let Ok(_lock) = Lock::new(&root.join(".cache.lock"), libc::LOCK_EX | libc::LOCK_NB) else {
             return Ok(());
@@ -558,7 +557,6 @@ mod imp {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
     fn prune(root: &Path, keep: &Path) -> Result<()> {
         let Ok(_lock) = Lock::new(&root.join(".cache.lock"), libc::LOCK_EX | libc::LOCK_NB) else {
             return Ok(());
@@ -607,6 +605,25 @@ mod imp {
     }
 
     #[cfg(target_os = "macos")]
+    fn clone_seed(seed: &Path, directory: &File, name: &std::ffi::CStr) -> Result<()> {
+        let seed = File::open(seed).map_err(fail)?;
+        // SAFETY: both file descriptors remain open and name is NUL-terminated.
+        if unsafe { libc::fclonefileat(seed.as_raw_fd(), directory.as_raw_fd(), name.as_ptr(), 0) }
+            != 0
+        {
+            return Err(fail(io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn clone_seed(seed: &Path, directory: &File, name: &std::ffi::CStr) -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let destination = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+            .join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+        crate::disk_utils::clone_or_copy_file(seed, &destination).map_err(fail)
+    }
+
     fn install_seed(seed: &Path, directory: &File, size: u64) -> Result<()> {
         fn open(directory: &File, name: &std::ffi::CStr, flags: i32) -> io::Result<File> {
             let descriptor = unsafe {
@@ -638,7 +655,6 @@ mod imp {
         let bytes = size
             .checked_mul(GIB)
             .ok_or_else(|| fail("storage size overflow"))?;
-        let seed = File::open(seed).map_err(fail)?;
         let name = std::ffi::CString::new(format!(
             ".pack-storage-{}-{}.raw",
             std::process::id(),
@@ -648,12 +664,8 @@ mod imp {
                 .as_nanos()
         ))
         .map_err(fail)?;
-        if unsafe { libc::fclonefileat(seed.as_raw_fd(), directory.as_raw_fd(), name.as_ptr(), 0) }
-            != 0
-        {
-            return Err(fail(io::Error::last_os_error()));
-        }
         let temporary = Temporary { directory, name };
+        clone_seed(seed, directory, &temporary.name)?;
         open(directory, &temporary.name, libc::O_RDONLY)
             .map_err(fail)?
             .set_permissions(fs::Permissions::from_mode(0o600))
@@ -694,7 +706,6 @@ mod imp {
             .map_err(fail)
     }
 
-    #[cfg(target_os = "macos")]
     pub(super) fn seed(name: &str, sidecar: &Path, requested: Option<u64>) -> Result<Option<u64>> {
         let mut file = File::open(sidecar).map_err(fail)?;
         let source_identity = identity(&file.metadata().map_err(fail)?);
@@ -1003,7 +1014,6 @@ mod imp {
             assert_eq!(reader.seek(SeekFrom::Start(0)).unwrap(), 0);
         }
 
-        #[cfg(target_os = "macos")]
         #[test]
         fn installation_stays_with_the_pinned_directory_after_a_same_name_retry() {
             let root = tempfile::tempdir().unwrap();
@@ -1037,7 +1047,6 @@ mod imp {
             assert_eq!(fs::read(abandoned.join("storage.formatted")).unwrap(), b"1");
         }
 
-        #[cfg(target_os = "macos")]
         #[test]
         fn a_deleted_target_cannot_redirect_installation_to_a_new_machine() {
             let root = tempfile::tempdir().unwrap();
@@ -1053,6 +1062,31 @@ mod imp {
             assert!(install_seed(&seed, &target, 1).is_err());
             assert_eq!(fs::read(path.join("storage.raw")).unwrap(), b"new machine");
             assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn linux_builder_reads_layers_through_a_private_idmap_mount() {
+            let features = builder_features(Path::new("/cache/layers"), Path::new("/vm/builder"));
+            assert_eq!(
+                features.pack_idmap_source.as_deref(),
+                Some(Path::new("/cache/layers"))
+            );
+            assert_eq!(
+                features.packed_layers_dir.as_deref(),
+                Some(Path::new("/vm/builder/packed_layers"))
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn macos_builder_mounts_layers_directly() {
+            let features = builder_features(Path::new("/cache/layers"), Path::new("/vm/builder"));
+            assert!(features.pack_idmap_source.is_none());
+            assert_eq!(
+                features.packed_layers_dir.as_deref(),
+                Some(Path::new("/cache/layers"))
+            );
         }
 
         #[test]

@@ -16,7 +16,7 @@ use crate::pool::{
     ForkPoolSlotRecord, ForkPoolSlotState,
 };
 use parking_lot::{Condvar, Mutex};
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -471,12 +471,36 @@ impl SmolvmDb {
     }
 
     pub(crate) fn insert_vm_for_launch(&self, name: &str, record: &VmRecord) -> Result<VmRecord> {
+        if record.native_scratch.is_some() {
+            return Err(Error::agent_conflict(
+                "insert VM record",
+                "claimed native scratch records require exact create or update operations",
+            ));
+        }
+        let _scratch_access = if self.path == Self::default_path()? {
+            Some(crate::native_scratch::acquire_unclaimed_database_access(name)?)
+        } else {
+            None
+        };
         let json = serde_json::to_vec(record).db_err("serialize vm record")?;
-        let existed = self.get_vm(name)?.is_some();
-        let published = self.with_conn(|conn| {
+        let (existed, published) = self.with_conn(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .db_err("begin machine publication")?;
+            let current: Option<Vec<u8>> = tx
+                .query_row("SELECT data FROM vms WHERE name = ?1", params![name], |row| row.get(0))
+                .optional()
+                .db_err(format!("read VM '{}' before insert", name))?;
+            if let Some(bytes) = &current {
+                let current: VmRecord = serde_json::from_slice(bytes)
+                    .db_err(format!("deserialize VM '{}' before insert", name))?;
+                if current.native_scratch.is_some() {
+                    return Err(Error::agent_conflict(
+                        "insert VM record",
+                        "claimed native scratch records require exact create or update operations",
+                    ));
+                }
+            }
             let changed = tx
                 .execute(
                     "INSERT INTO vms (name, data)
@@ -497,7 +521,7 @@ impl SmolvmDb {
                 launch_admission::review::read_record(&tx, &self.path.canonicalize()?, name)?
                     .ok_or_else(|| Error::vm_not_found(name))?;
             tx.commit().db_err("commit machine publication")?;
-            Ok(published)
+            Ok((current.is_some(), published))
         })?;
         if !existed {
             self.journal_insert(name, record);
@@ -525,6 +549,12 @@ impl SmolvmDb {
     /// that have not been threaded through the reservation API cannot clobber a
     /// machine whose per-machine data directory is being prepared.
     pub fn insert_vm_if_not_exists(&self, name: &str, record: &VmRecord) -> Result<bool> {
+        if record.native_scratch.is_some() {
+            return Err(Error::agent_conflict(
+                "insert VM record",
+                "claimed native scratch records require a create reservation",
+            ));
+        }
         let json = serde_json::to_vec(record).db_err("serialize vm record")?;
         self.with_conn(|conn| {
             let changed = conn
@@ -550,6 +580,36 @@ impl SmolvmDb {
     pub fn get_vm(&self, name: &str) -> Result<Option<VmRecord>> {
         let database = self.path.canonicalize()?;
         self.with_read_conn(|conn| launch_admission::review::read_record(conn, &database, name))
+    }
+
+    pub(crate) fn read_vm_if_exists(name: &str) -> Result<Option<VmRecord>> {
+        Self::read_vm_at_if_exists(&Self::default_path()?, name)
+    }
+
+    pub(crate) fn read_vm_at_if_exists(path: &Path, name: &str) -> Result<Option<VmRecord>> {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(Error::database_unavailable(format!("inspect database: {error}"))),
+        };
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return Err(Error::database_unavailable("database path is not a regular file"));
+        }
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+            .map_err(|error| Error::database_unavailable(format!("open database read-only: {error}")))?;
+        connection.busy_timeout(BUSY_TIMEOUT).db_err("set read-only database busy_timeout")?;
+        let data: Option<Vec<u8>> = connection
+            .query_row("SELECT data FROM vms WHERE name = ?1", params![name], |row| row.get(0))
+            .optional()
+            .db_err(format!("read VM '{}' without initializing database", name))?;
+        data.map(|bytes| {
+            serde_json::from_slice(&bytes)
+                .db_err(format!("deserialize VM '{}'", name))
+        })
+        .transpose()
     }
 
     /// Remove a VM record by name, returning the removed record if it existed.
@@ -584,8 +644,34 @@ impl SmolvmDb {
         tx: &Transaction<'_>,
         name: &str,
     ) -> Result<Option<VmRecord>> {
-        launch_admission::revoke_removed_member(tx, name)?;
+        Self::remove_vm_with_identity(tx, name, None)
+    }
 
+    pub(crate) fn remove_vm_if_native_scratch(
+        &self,
+        name: &str,
+        identity: &crate::config::NativeScratchIdentity,
+    ) -> Result<Option<VmRecord>> {
+        self.with_durable_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .db_err("begin native scratch record removal")?;
+            let removed = Self::remove_vm_with_identity(&tx, name, Some(identity))?;
+            tx.commit().db_err("commit native scratch record removal")?;
+            Ok(removed)
+        })
+        .inspect(|removed| {
+            if let Some(record) = removed {
+                crate::usage::on_remove(name, record);
+            }
+        })
+    }
+
+    fn remove_vm_with_identity(
+        tx: &Transaction<'_>,
+        name: &str,
+        identity: Option<&crate::config::NativeScratchIdentity>,
+    ) -> Result<Option<VmRecord>> {
         let data: Option<Vec<u8>> = tx
             .query_row(
                 "SELECT data FROM vms WHERE name = ?1",
@@ -593,45 +679,39 @@ impl SmolvmDb {
                 |row| row.get(0),
             )
             .optional()
-            .db_err(format!("get vm '{}'", name))?;
-
-        let record = match data {
-            Some(bytes) => {
-                let r: VmRecord = serde_json::from_slice(&bytes)
-                    .db_err(format!("deserialize vm record '{}'", name))?;
-                tx.execute("DELETE FROM vms WHERE name = ?1", params![name])
-                    .db_err(format!("remove vm '{}'", name))?;
-                // Reusing a name starts a new lifetime; delayed requests
-                // from the deleted machine must never capture it.
-                tx.execute(
-                    "UPDATE vm_pause_operations SET consumed = 1 WHERE name = ?1 AND consumed = 0",
-                    params![name],
-                )
-                .db_err("retire deleted machine's pause intents")?;
-                tx.execute(
-                    "DELETE FROM vm_resize_intents WHERE name = ?1",
-                    params![name],
-                )
-                .db_err("remove VM resize intent")?;
-                tx.execute(
-                    "DELETE FROM vm_resize_receipts WHERE name = ?1",
-                    params![name],
-                )
-                .db_err("remove VM resize receipts")?;
-                // A retained checkpoint only means anything while its golden
-                // process is alive, so it dies with the record rather than
-                // waiting for a sweep that only the pool controller runs.
-                tx.execute(
-                    "DELETE FROM fork_pool_snapshots WHERE golden = ?1",
-                    params![name],
-                )
-                .db_err(format!("remove retained fork snapshot for '{}'", name))?;
-                Some(r)
+            .db_err(format!("get vm '{name}'"))?;
+        let Some(bytes) = data else {
+            if identity.is_none() {
+                launch_admission::revoke_removed_member(tx, name)?;
             }
-            None => None,
+            return Ok(None);
         };
-
-        Ok(record)
+        let record: VmRecord = serde_json::from_slice(&bytes)
+            .db_err(format!("deserialize vm record '{name}'"))?;
+        if record.native_scratch.as_ref() != identity {
+            return match identity {
+                Some(_) => Ok(None),
+                None => Err(Error::agent_conflict(
+                    "remove VM record",
+                    "claimed native scratch machines require exact scratch release",
+                )),
+            };
+        }
+        launch_admission::revoke_removed_member(tx, name)?;
+        tx.execute("DELETE FROM vms WHERE name = ?1", params![name])
+            .db_err(format!("remove vm '{name}'"))?;
+        tx.execute(
+            "UPDATE vm_pause_operations SET consumed = 1 WHERE name = ?1 AND consumed = 0",
+            params![name],
+        )
+        .db_err("retire deleted machine's pause intents")?;
+        tx.execute("DELETE FROM vm_resize_intents WHERE name = ?1", params![name])
+            .db_err("remove VM resize intent")?;
+        tx.execute("DELETE FROM vm_resize_receipts WHERE name = ?1", params![name])
+            .db_err("remove VM resize receipts")?;
+        tx.execute("DELETE FROM fork_pool_snapshots WHERE golden = ?1", params![name])
+            .db_err(format!("remove retained fork snapshot for '{name}'"))?;
+        Ok(Some(record))
     }
 
     /// List all VM records, ordered by name so every listing of the same
@@ -754,7 +834,7 @@ impl SmolvmDb {
     where
         F: FnOnce(&mut VmRecord),
     {
-        self.update_vm_with_durability(name, f, false, false, None)
+        self.update_vm_with_durability(name, f, false, false, None, None)
     }
 
     /// Startup bookkeeping may only change the row reviewed by this caller.
@@ -768,7 +848,7 @@ impl SmolvmDb {
         F: FnOnce(&mut VmRecord),
     {
         review.check_name(Some(name))?;
-        self.update_vm_with_durability(name, f, false, false, Some(review))
+        self.update_vm_with_durability(name, f, false, false, Some(review), None)
     }
 
     pub(crate) fn update_reviewed_vm_durable<F>(
@@ -781,7 +861,7 @@ impl SmolvmDb {
         F: FnOnce(&mut VmRecord),
     {
         review.check_name(Some(name))?;
-        self.update_vm_with_durability(name, f, true, false, Some(review))
+        self.update_vm_with_durability(name, f, true, false, Some(review), None)
     }
 
     /// Update only the machine whose database record the caller reviewed.
@@ -839,6 +919,7 @@ impl SmolvmDb {
             true,
             finish_pause,
             Some(&review),
+            None,
         )?
         .ok_or_else(|| Error::vm_not_found(&reviewed.name))
     }
@@ -848,7 +929,7 @@ impl SmolvmDb {
     where
         F: FnOnce(&mut VmRecord),
     {
-        self.update_vm_with_durability(name, f, true, false, None)
+        self.update_vm_with_durability(name, f, true, false, None, None)
     }
 
     /// [`Self::update_vm_durable`] of the machine `reviewed` was read from, never one deleted and created again under
@@ -862,7 +943,45 @@ impl SmolvmDb {
         F: FnOnce(&mut VmRecord) -> Result<()>,
     {
         let review = launch_admission::LaunchReview::from_record(reviewed)?;
-        self.try_update_vm_with_durability(&reviewed.name, f, true, false, Some(&review))
+        self.try_update_vm_with_durability(&reviewed.name, f, true, false, Some(&review), None)
+    }
+
+    pub(crate) fn update_reviewed_vm_native_scratch<F>(
+        &self,
+        review: &launch_admission::LaunchReview,
+        name: &str,
+        identity: &crate::config::NativeScratchIdentity,
+        f: F,
+    ) -> Result<Option<VmRecord>>
+    where
+        F: FnOnce(&mut VmRecord),
+    {
+        review.check_name(Some(name))?;
+        self.update_vm_with_durability(name, f, false, false, Some(review), Some(identity))
+    }
+
+    pub(crate) fn update_vm_native_scratch<F>(
+        &self,
+        name: &str,
+        identity: &crate::config::NativeScratchIdentity,
+        f: F,
+    ) -> Result<Option<VmRecord>>
+    where
+        F: FnOnce(&mut VmRecord),
+    {
+        self.update_vm_with_durability(name, f, false, false, None, Some(identity))
+    }
+
+    pub(crate) fn update_vm_durable_native_scratch<F>(
+        &self,
+        name: &str,
+        identity: &crate::config::NativeScratchIdentity,
+        f: F,
+    ) -> Result<Option<VmRecord>>
+    where
+        F: FnOnce(&mut VmRecord),
+    {
+        self.update_vm_with_durability(name, f, true, false, None, Some(identity))
     }
 
     /// Commit resumed execution and retire retry keys in the same transaction.
@@ -870,7 +989,7 @@ impl SmolvmDb {
     where
         F: FnOnce(&mut VmRecord),
     {
-        self.update_vm_with_durability(name, f, true, true, None)
+        self.update_vm_with_durability(name, f, true, true, None, None)
     }
 
     /// A consumed key can never initiate a second pause after a successful resume.
@@ -925,6 +1044,7 @@ impl SmolvmDb {
         durable: bool,
         finish_pause: bool,
         review: Option<&launch_admission::LaunchReview>,
+        native_scratch: Option<&crate::config::NativeScratchIdentity>,
     ) -> Result<Option<VmRecord>>
     where
         F: FnOnce(&mut VmRecord),
@@ -938,6 +1058,7 @@ impl SmolvmDb {
             durable,
             finish_pause,
             review,
+            native_scratch,
         )
     }
 
@@ -948,6 +1069,7 @@ impl SmolvmDb {
         durable: bool,
         finish_pause: bool,
         review: Option<&launch_admission::LaunchReview>,
+        native_scratch: Option<&crate::config::NativeScratchIdentity>,
     ) -> Result<Option<VmRecord>>
     where
         F: FnOnce(&mut VmRecord) -> Result<()>,
@@ -981,8 +1103,20 @@ impl SmolvmDb {
                     Some(bytes) => {
                         let mut record: VmRecord = serde_json::from_slice(&bytes)
                             .db_err(format!("deserialize vm record '{}'", name))?;
+                        if record.native_scratch.as_ref() != native_scratch {
+                            return Err(Error::agent_conflict(
+                                "update vm",
+                                "native scratch identity is missing or does not match",
+                            ));
+                        }
                         let before = record.clone();
                         f(&mut record)?;
+                        if record.native_scratch.as_ref() != native_scratch {
+                            return Err(Error::agent_conflict(
+                                "update vm",
+                                "native scratch identity cannot be changed by an update",
+                            ));
+                        }
                         transition = Some((before, record.clone()));
                         if finish_pause {
                             tx.execute(
@@ -1051,7 +1185,19 @@ impl SmolvmDb {
                 let bytes = data.ok_or_else(|| Error::vm_not_found(name))?;
                 let mut record: VmRecord = serde_json::from_slice(&bytes)
                     .db_err(format!("deserialize vm record '{name}'"))?;
+                if record.native_scratch.is_some() {
+                    return Err(Error::agent_conflict(
+                        "batch vm update",
+                        format!("machine '{name}' is owned by native scratch"),
+                    ));
+                }
                 f(name, &mut record);
+                if record.native_scratch.is_some() {
+                    return Err(Error::agent_conflict(
+                        "batch vm update",
+                        format!("machine '{name}' cannot become native scratch-owned in a batch update"),
+                    ));
+                }
                 let new_data = serde_json::to_vec(&record).db_err("serialize batch vm record")?;
                 tx.execute(
                     "UPDATE vms SET data = ?2 WHERE name = ?1",
@@ -1730,6 +1876,7 @@ impl SmolvmDb {
                         serde_json::from_slice::<VmRecord>(bytes)
                             .map(|vm| {
                                 vm.forkpoint_held
+                                        && vm.native_scratch.is_none()
                                     && vm.golden.as_deref() == Some(pool.golden.as_str())
                             })
                             .unwrap_or(false)
@@ -2502,6 +2649,47 @@ mod tests {
     }
 
     #[test]
+    fn native_scratch_record_updates_require_exact_identity() {
+        let (_dir, db) = temp_db();
+        let identity = crate::config::NativeScratchIdentity {
+            scratch_id: "123e4567-e89b-42d3-a456-426614174000".into(),
+            incarnation: "1".into(),
+            plan_digest: "a".repeat(64),
+        };
+        let mut record = VmRecord::new("owned".into(), 1, 512, vec![], vec![], false);
+        record.native_scratch = Some(identity.clone());
+        let token = SmolvmDb::create_reservation_token();
+        assert!(db.reserve_vm_create("owned", &token).unwrap());
+        assert!(db.commit_reserved_vm("owned", &token, &record).unwrap());
+
+        assert!(db.update_vm("owned", |record| record.cpus = 2).is_err());
+        let mut unclaimed = record.clone();
+        unclaimed.native_scratch = None;
+        assert!(db.insert_vm("owned", &unclaimed).is_err());
+        assert_eq!(db.get_vm("owned").unwrap().unwrap().native_scratch, Some(identity.clone()));
+        assert!(db.insert_vm("new-claim", &record).is_err());
+        assert!(db.get_vm("new-claim").unwrap().is_none());
+        assert!(db
+            .update_vm_native_scratch("owned", &crate::config::NativeScratchIdentity {
+                plan_digest: "b".repeat(64),
+                ..identity.clone()
+            }, |record| record.cpus = 2)
+            .is_err());
+        assert!(db
+            .update_vm_native_scratch("owned", &identity, |record| {
+                record.cpus = 2;
+                record.native_scratch = None;
+            })
+            .is_err());
+        assert!(db
+            .update_vm_native_scratch("owned", &identity, |record| record.cpus = 2)
+            .unwrap()
+            .is_some());
+        assert!(db.update_vms(&["owned".into()], |_, record| record.cpus = 3).is_err());
+        assert_eq!(db.get_vm("owned").unwrap().unwrap().cpus, 2);
+    }
+
+    #[test]
     fn fork_descendants_are_returned_deepest_first() {
         let (_dir, db) = temp_db();
         for (name, parent) in [
@@ -2872,6 +3060,26 @@ mod tests {
 
         let vms = db.list_vms().unwrap();
         assert_eq!(vms.len(), 2);
+    }
+
+    #[test]
+    fn readonly_vm_inspection_does_not_create_a_database_and_reads_wal_state() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("missing").join("smolvm.db");
+        assert!(SmolvmDb::read_vm_at_if_exists(&path, "planned").unwrap().is_none());
+        assert!(!path.exists());
+        assert!(!path.parent().unwrap().exists());
+
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        let db = SmolvmDb::open_at(&path).unwrap();
+        let record = VmRecord::new("planned".into(), 1, 512, vec![], vec![], false);
+        db.insert_vm("planned", &record).unwrap();
+        assert_eq!(
+            SmolvmDb::read_vm_at_if_exists(&path, "planned")
+                .unwrap()
+                .map(|record| record.name),
+            Some(record.name)
+        );
     }
 
     #[test]

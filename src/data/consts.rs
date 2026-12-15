@@ -11,6 +11,9 @@ pub const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 /// to the current executable. This is primarily used by embedded runtimes.
 pub const ENV_SMOLVM_LIB_DIR: &str = "SMOLVM_LIB_DIR";
 
+/// Name of the environment variable that selects an exclusive disk-template directory.
+pub const ENV_SMOLVM_TEMPLATE_ROOT: &str = smolvm_pack::assets::ENV_SMOLVM_TEMPLATE_ROOT;
+
 /// Default machine name for `machine` subcommands that take `--name`.
 ///
 /// An explicit `--name` always wins. Meant for per-workspace tooling (direnv

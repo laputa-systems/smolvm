@@ -657,7 +657,7 @@ pub fn clone_or_copy_file(src: &Path, dst: &Path) -> Result<()> {
         // Do not retry an I/O failure as a dense copy: that can hide a damaged
         // source or turn a nearly empty VM disk into gigabytes of allocations.
         let bytes =
-            sparse_copy(src, dst).map_err(|e| Error::storage("copy sparse file", e.to_string()))?;
+            sparse_copy(src, dst).map_err(|e| Error::storage("copy sparse file", format!("{}: {e}", src.display())))?;
         tracing::debug!(src = %src.display(), dst = %dst.display(), bytes_copied = bytes, "sparse copy succeeded");
         Ok(())
     }

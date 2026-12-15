@@ -2,10 +2,47 @@
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+#[value(rename_all = "kebab-case")]
+/// Finite on-disk layout policies supported by native VM creation and restore.
+pub enum DiskProfile {
+    /// Private raw disks without copy-on-write overlays.
+    PrivateRawV1,
+}
+
 use crate::data::storage::{
     DEFAULT_OVERLAY_SIZE_GIB, DEFAULT_STORAGE_SIZE_GIB, OVERLAY_DISK_FILENAME,
     STORAGE_DISK_FILENAME,
 };
+
+impl DiskProfile {
+    pub(crate) fn private_raw_geometry(
+        storage_gib: Option<u64>,
+        overlay_gib: Option<u64>,
+    ) -> Result<(u64, u64), String> {
+        let storage_bytes = private_raw_disk_bytes(
+            "storage",
+            storage_gib.unwrap_or(DEFAULT_STORAGE_SIZE_GIB),
+        )?;
+        let overlay_bytes = private_raw_disk_bytes(
+            "overlay",
+            overlay_gib.unwrap_or(DEFAULT_OVERLAY_SIZE_GIB),
+        )?;
+        Ok((storage_bytes, overlay_bytes))
+    }
+}
+
+fn private_raw_disk_bytes(name: &str, size_gib: u64) -> Result<u64, String> {
+    let bytes = size_gib
+        .checked_mul(crate::data::consts::BYTES_PER_GIB)
+        .filter(|bytes| *bytes <= i64::MAX as u64)
+        .ok_or_else(|| format!("private-raw-v1 {name} disk size exceeds the supported file extent"))?;
+    if bytes == 0 {
+        return Err(format!("private-raw-v1 {name} disk size must be greater than zero"));
+    }
+    Ok(bytes)
+}
 
 /// On-disk image format for a VM's block disks. Fork clones attach a `Qcow2`
 /// copy-on-write overlay backed by the golden's `Raw` disk; every other VM uses
@@ -336,6 +373,23 @@ impl CacheDisk {
         let format = detect_disk_format(&base);
         crate::agent::create_disk_overlays(&[(layer.clone(), base, format)])?;
         Ok(layer)
+    }
+}
+
+#[cfg(test)]
+mod private_raw_tests {
+    use super::*;
+
+    #[test]
+    fn private_raw_geometry_is_checked_and_uses_bounded_defaults() {
+        let (storage, overlay) = DiskProfile::private_raw_geometry(None, None).unwrap();
+        assert_eq!(storage, DEFAULT_STORAGE_SIZE_GIB * crate::data::consts::BYTES_PER_GIB);
+        assert_eq!(overlay, DEFAULT_OVERLAY_SIZE_GIB * crate::data::consts::BYTES_PER_GIB);
+        assert!(DiskProfile::private_raw_geometry(Some(0), Some(1)).is_err());
+        assert!(DiskProfile::private_raw_geometry(Some(u64::MAX), Some(1)).is_err());
+        let max_gib = i64::MAX as u64 / crate::data::consts::BYTES_PER_GIB;
+        assert!(DiskProfile::private_raw_geometry(Some(max_gib), Some(1)).is_ok());
+        assert!(DiskProfile::private_raw_geometry(Some(max_gib + 1), Some(1)).is_err());
     }
 }
 

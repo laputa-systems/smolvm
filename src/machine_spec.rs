@@ -1287,7 +1287,11 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
             let pack = PackDefaults::of(manifest);
             let captured_net = checkpoint.network.clone().unwrap_or_default();
             let workload = checkpoint.workload.as_ref();
-            refuse_artifact_local_dir(workload.map(|workload| workload.image.as_str()))?;
+            let packed_image_on_storage =
+                crate::portable_checkpoint::checkpoint_image_on_storage(checkpoint);
+            if !packed_image_on_storage {
+                refuse_artifact_local_dir(workload.map(|workload| workload.image.as_str()))?;
+            }
 
             // The workload: already running, so its command, user and init
             // are the checkpoint's.
@@ -1652,8 +1656,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                             .credential_policy
                             .as_ref()
                             .is_some_and(|policy| !policy.is_empty()),
-                    packed_image_on_storage:
-                        crate::portable_checkpoint::checkpoint_image_on_storage(checkpoint),
+                    packed_image_on_storage,
                     extra_ca_roots_mount: captured_settings.extra_ca_roots_mount,
                 }),
             }
@@ -1993,6 +1996,8 @@ impl ResolvedSpec {
             credential_withheld_variables: Default::default(),
             ephemeral,
             source_smolmachine: None,
+            disk_profile: None,
+            native_scratch: None,
             packed_image_on_storage: restored.packed_image_on_storage,
             image_from_artifact,
             source_registry_ref: None,
