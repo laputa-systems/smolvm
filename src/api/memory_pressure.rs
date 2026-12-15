@@ -806,7 +806,7 @@ async fn pause(state: &Arc<ApiState>, name: &str, reason: String) -> bool {
                 .map(|d| d.as_secs())
                 .unwrap_or(0)
         );
-        runtime.pause_machine_with_operation(&name2, &operation)?;
+        runtime.pause_machine_with_operation(&name2, &operation, None)?;
         // The pause stopped the VMM, but the registry's manager still holds
         // vm.lock; release it as the HTTP pause does, or no resume can start.
         if let Ok(entry) = state2.get_machine(&name2) {

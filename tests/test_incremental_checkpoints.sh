@@ -5,6 +5,7 @@ set -euo pipefail
 
 bin=${SMOLVM_BIN:-smolvm}
 root=$(mktemp -d "${SMOLVM_QA_ROOT:-$PWD}/checkpoint-qa.XXXXXX")
+capture_budget_bytes=34359738368
 prefix="checkpoint-qa-$$"
 source_vm="$prefix-source"
 first_vm="$prefix-first"
@@ -27,12 +28,12 @@ printf 'Artifacts and logs: %s\n' "$root"
 first_hash=$("$bin" machine exec --name "$source_vm" -- sha256sum /dev/shm/cow-data | awk '/^[0-9a-f]+ / {print $1}')
 [[ ${#first_hash} == 64 ]]
 
-"$bin" machine checkpoint --name "$source_vm" --store "$root/store" --output "$root/first.smolcheckpoint" | tee "$root/first.log"
+"$bin" machine checkpoint --name "$source_vm" --store "$root/store" --output "$root/first.smolcheckpoint" --capture-budget-bytes "$capture_budget_bytes" | tee "$root/first.log"
 "$bin" machine exec --name "$source_vm" -- sh -ec 'dd if=/dev/zero of=/dev/shm/cow-data bs=4096 count=16 seek=256 conv=notrunc; echo second > /root/checkpoint-marker; echo second > /dev/shm/checkpoint-marker'
 second_hash=$("$bin" machine exec --name "$source_vm" -- sha256sum /dev/shm/cow-data | awk '/^[0-9a-f]+ / {print $1}')
 [[ ${#second_hash} == 64 && "$first_hash" != "$second_hash" ]]
-"$bin" machine checkpoint --name "$source_vm" --store "$root/store" --output "$root/second.smolcheckpoint" | tee "$root/second.log"
-if "$bin" machine checkpoint --name "$source_vm" --store "$root/store" --output "$root/second.smolcheckpoint"; then
+"$bin" machine checkpoint --name "$source_vm" --store "$root/store" --output "$root/second.smolcheckpoint" --capture-budget-bytes "$capture_budget_bytes" | tee "$root/second.log"
+if "$bin" machine checkpoint --name "$source_vm" --store "$root/store" --output "$root/second.smolcheckpoint" --capture-budget-bytes "$capture_budget_bytes"; then
     printf 'FAIL: overwrote a checkpoint\n' >&2; exit 1
 fi
 "$bin" machine exec --name "$source_vm" -- sh -ec 'echo later > /root/checkpoint-marker; echo later > /dev/shm/checkpoint-marker'
@@ -65,7 +66,7 @@ verify "$export_vm" second "$second_hash"
 
 # Interrupt only this test's capture client after a stored RAM object proves
 # that the source has resumed and streaming has begun.
-"$bin" machine checkpoint --name "$source_vm" --store "$root/interrupted-store" --output "$root/interrupted.smolcheckpoint" >"$root/interrupted.log" 2>&1 &
+"$bin" machine checkpoint --name "$source_vm" --store "$root/interrupted-store" --output "$root/interrupted.smolcheckpoint" --capture-budget-bytes "$capture_budget_bytes" >"$root/interrupted.log" 2>&1 &
 capture_pid=$!
 streaming=false
 for ((attempt = 0; attempt < 1000; attempt++)); do
@@ -87,5 +88,5 @@ wait "$capture_pid" 2>/dev/null || true
 "$bin" machine checkpoint-prune --store "$root/interrupted-store"
 [[ -z $(find "$root/interrupted-store/staging" -mindepth 1 -maxdepth 1 -type d) ]]
 [[ -z $(find "$root/interrupted-store/objects" -type f) ]]
-"$bin" machine checkpoint --name "$source_vm" --store "$root/store" --output "$root/after-interrupt.smolcheckpoint"
+"$bin" machine checkpoint --name "$source_vm" --store "$root/store" --output "$root/after-interrupt.smolcheckpoint" --capture-budget-bytes "$capture_budget_bytes"
 printf 'PASS: RAM, disk, rollback, branch isolation, source continuation, standalone export, and interrupted-capture recovery\n'

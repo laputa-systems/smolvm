@@ -729,6 +729,7 @@ pub fn build_create_params(
         overlay_gb,
         block_io: block_io.unwrap_or_default(),
         disk_durability: disk_durability.unwrap_or_default(),
+        disk_profile: None,
         allowed_cidrs,
         block_private,
         egress_rules,

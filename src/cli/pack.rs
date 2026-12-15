@@ -22,6 +22,7 @@ use smolvm_pack::packer::Packer;
 use smolvm_pack::signing::sign_with_hypervisor_entitlements;
 use smolvm_protocol::AgentResponse;
 use std::path::PathBuf;
+use std::num::NonZeroU64;
 use tracing::{debug, info, warn};
 
 /// Floor for the temporary pack VM's storage disk (GiB). Matches the export
@@ -60,6 +61,9 @@ pub enum PackCmd {
     /// Inspect a .smolmachine artifact in a registry (without downloading)
     Inspect(PackInspectCmd),
 
+    /// Verify and print a local sidecar manifest without registry access or execution.
+    InspectLocal(PackInspectLocalCmd),
+
     /// Clean up cached pack extractions to free disk space
     Prune(PackPruneCmd),
 }
@@ -73,6 +77,7 @@ impl PackCmd {
             PackCmd::Pull(cmd) => cmd.run(),
             PackCmd::List(cmd) => cmd.run(),
             PackCmd::Inspect(cmd) => cmd.run(),
+            PackCmd::InspectLocal(cmd) => cmd.run(),
             PackCmd::Prune(cmd) => cmd.run(),
         }
     }
@@ -114,6 +119,21 @@ pub struct CheckpointCmd {
     /// Export a stored checkpoint directory as one portable file.
     #[arg(long, value_name = "CHECKPOINT", conflicts_with = "store")]
     pub export_from: Option<PathBuf>,
+    /// Maximum cumulative logical bytes this capture may create.
+    #[arg(
+        long = "capture-budget-bytes",
+        value_name = "BYTES",
+        value_parser = clap::value_parser!(NonZeroU64),
+        required_unless_present = "export_from",
+        conflicts_with = "export_from"
+    )]
+    pub capture_budget_bytes: Option<NonZeroU64>,
+
+    #[arg(long, requires = "name", conflicts_with = "export_from")]
+    pub scratch_id: Option<String>,
+
+    #[arg(long, requires = "scratch_id", conflicts_with = "export_from")]
+    pub scratch_plan_digest: Option<String>,
     /// With --export-from: which generation to export — `~N` (N back along
     /// the history, `~0` is the checkpoint itself), a generation id, or an id
     /// prefix. Quote `~N` in zsh, e.g. `--at '~1'`. See `machine checkpoint-log`.
@@ -144,6 +164,13 @@ pub struct CheckpointCmd {
     /// use `machine create --from CHECKPOINT -v NEW_HOST:GUEST[:ro|:rw]`.
     #[arg(long = "host-mounts")]
     pub host_mounts: bool,
+
+    /// Keep the machine paused until the checkpoint is packed, and pack its
+    /// raw disks in place instead of staging private copies of them. The
+    /// pause lasts the whole capture; a caller that waits for the capture
+    /// anyway saves the staged disk bytes.
+    #[arg(long = "resume-after-packaging", conflicts_with_all = ["store", "export_from"])]
+    pub resume_after_packaging: bool,
 
     /// Path to library directory containing libkrun and libkrunfw.
     #[arg(long, value_name = "DIR", hide = true)]
@@ -182,23 +209,48 @@ impl CheckpointCmd {
         let name = self
             .name
             .ok_or_else(|| smolvm::Error::config("checkpoint", "--name is required"))?;
-        let result = smolvm::portable_checkpoint::capture_to_path_with_history(
-            &name,
-            &self.output,
-            &smolvm::portable_checkpoint::CaptureOptions {
+        let options = smolvm::portable_checkpoint::CaptureOptions {
                 prepared_cache_budget_bytes: None,
+                capture_budget_bytes: Some(self.capture_budget_bytes.ok_or_else(|| {
+                    smolvm::Error::config(
+                        "checkpoint capture budget",
+                        "--capture-budget-bytes is required for live capture",
+                    )
+                })?),
                 host_mounts: self.host_mounts,
                 store_dir: self.store.clone(),
                 staging_dir: self.staging_dir,
                 lib_dir: self.lib_dir,
                 rootfs_dir: self.rootfs_dir,
-            },
-            self.history,
-        )?;
-        println!(
-            "Source resumed after {:.3}s; packaging continued in the background",
-            result.source_pause.as_secs_f64()
-        );
+                source_resume: if self.resume_after_packaging {
+                    smolvm::portable_checkpoint::SourceResume::AfterPackaging
+                } else {
+                    smolvm::portable_checkpoint::SourceResume::BeforePackaging
+                },
+            };
+        let result = match (self.scratch_id, self.scratch_plan_digest) {
+            (Some(scratch_id), Some(plan_digest)) => smolvm::portable_checkpoint::capture_to_path_with_history_claimed(
+                &name,
+                &scratch_id,
+                &plan_digest,
+                &self.output,
+                &options,
+                self.history,
+            )?,
+            (None, None) => smolvm::portable_checkpoint::capture_to_path_with_history(
+                &name,
+                &self.output,
+                &options,
+                self.history,
+            )?,
+            _ => return Err(smolvm::Error::config("checkpoint", "scratch id and plan digest are required together")),
+        };
+        if !self.resume_after_packaging {
+            println!(
+                "Source resumed after {:.3}s; packaging continued in the background",
+                result.source_pause.as_secs_f64()
+            );
+        }
         println!(
             "Checkpointed '{}' to {} ({} MiB written, {:.3}s total, {:.3}s source pause)",
             name,
@@ -2924,5 +2976,105 @@ mod staging_tests {
             "an old directory without a lock is removed"
         );
         assert!(held.dir.path().exists());
+    }
+}
+
+/// Inspect a verified local sidecar through the existing native manifest codec.
+#[derive(Args, Debug)]
+pub struct PackInspectLocalCmd {
+    /// Return a verified whole-file receipt instead of the manifest.
+    #[arg(long)]
+    pub receipt: bool,
+    /// Local sidecar file to checksum and inspect.
+    pub file: PathBuf,
+}
+
+fn inspect_local_manifest(path: &std::path::Path) -> smolvm::Result<Vec<u8>> { inspect_local(path, false) }
+
+fn inspect_local(path: &std::path::Path, receipt: bool) -> smolvm::Result<Vec<u8>> {
+    const MAX_LOCAL_MANIFEST_BYTES: u64 = 1024 * 1024;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)?;
+    let before = file.metadata()?;
+    if !before.is_file() { return Err(Error::config("inspect local pack", "sidecar must be a regular file")); }
+    let pack_error = |error| Error::Io(std::io::Error::other(error));
+    let footer = smolvm_pack::packer::read_footer_from_file(&mut file).map_err(pack_error)?;
+    if footer.assets_offset != 0 { return Err(Error::config("inspect local pack", "requires a standalone native sidecar")); }
+    if footer.manifest_size > MAX_LOCAL_MANIFEST_BYTES { return Err(Error::config("inspect local pack", "manifest exceeds 1 MiB")); }
+    if !smolvm_pack::packer::verify_sidecar_checksum_file(&mut file, &footer).map_err(pack_error)? {
+        return Err(Error::config("inspect local pack", "sidecar checksum mismatch"));
+    }
+    let manifest = smolvm_pack::packer::read_manifest_from_file(&mut file, &footer).map_err(pack_error)?;
+    if receipt {
+        if let Some(checkpoint) = &manifest.checkpoint { smolvm::portable_checkpoint::validate_compatibility(checkpoint)?; }
+    }
+    let mut bytes = if receipt {
+        use std::io::{Read, Seek};
+        use std::os::unix::fs::MetadataExt;
+        use sha2::{Digest, Sha256};
+        file.rewind()?;
+        let mut digest = Sha256::new();
+        let mut buffer = [0_u8; 64 * 1024];
+        let mut length = 0_u64;
+        loop {
+            let count = file.read(&mut buffer)?;
+            if count == 0 { break; }
+            length = length.checked_add(count as u64).ok_or_else(|| Error::config("inspect local pack", "file length overflow"))?;
+            if length > before.len() { return Err(Error::config("inspect local pack", "sidecar changed while inspecting")); }
+            digest.update(&buffer[..count]);
+        }
+        let after = file.metadata()?;
+        let identity = |meta: &std::fs::Metadata| (meta.dev(), meta.ino(), meta.len(), meta.mode(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec());
+        if length != before.len() || identity(&before) != identity(&after) { return Err(Error::config("inspect local pack", "sidecar changed while inspecting")); }
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Receipt { version: u8, kind: &'static str, sha256: String, byte_length: String }
+        serde_json::to_vec(&Receipt { version: 1, kind: if manifest.checkpoint.is_some() { "checkpoint" } else { "material" }, sha256: format!("sha256:{:x}", digest.finalize()), byte_length: length.to_string() })
+    } else { serde_json::to_vec(&manifest) }.map_err(|error| Error::Io(std::io::Error::other(error)))?;
+    bytes.push(b'\n');
+    if bytes.len() > MAX_LOCAL_MANIFEST_BYTES as usize { return Err(Error::config("inspect local pack", "JSON manifest exceeds 1 MiB")); }
+    Ok(bytes)
+}
+
+impl PackInspectLocalCmd {
+    pub fn run(self) -> smolvm::Result<()> {
+        use std::io::Write;
+        let bytes = if self.receipt { inspect_local(&self.file, true)? } else { inspect_local_manifest(&self.file)? };
+        let mut output = std::io::stdout().lock();
+        output.write_all(&bytes)?;
+        output.flush()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod inspect_local_tests {
+    use super::*;
+    use std::io::{Seek, Write};
+
+    #[test]
+    fn local_inspection_returns_verified_native_manifest_and_refuses_corruption() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = PackManifest::new("local:prepared".into(), "sha256:config-digest".into(), "linux/arm64".into(), "darwin/arm64".into());
+        let artifact = root.path().join("prepared.smolmachine");
+        Packer::new(manifest).pack_artifact(&artifact).unwrap();
+        let receipt: serde_json::Value = serde_json::from_slice(&inspect_local(&artifact, true).unwrap()).unwrap();
+        use sha2::{Digest, Sha256};
+        assert_eq!(receipt["kind"], "material");
+        assert_eq!(receipt["byteLength"], std::fs::metadata(&artifact).unwrap().len().to_string());
+        assert_eq!(receipt["sha256"], format!("sha256:{:x}", Sha256::digest(std::fs::read(&artifact).unwrap())));
+        let bytes = inspect_local_manifest(&artifact).unwrap();
+        let manifest: PackManifest = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(manifest.digest, "sha256:config-digest"); assert_eq!(manifest.platform, "linux/arm64");
+        let mut file = std::fs::OpenOptions::new().write(true).open(&artifact).unwrap();
+        file.seek(std::io::SeekFrom::Start(0)).unwrap(); file.write_all(b"X").unwrap(); file.flush().unwrap();
+        assert!(inspect_local_manifest(&artifact).is_err());
+        assert!(inspect_local(&artifact, true).is_err());
     }
 }

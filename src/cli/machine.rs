@@ -491,6 +491,27 @@ pub enum MachineCmd {
 
     /// Describe checkpoint requirements as JSON without pausing the machine
     CheckpointRequirements(super::pack::CheckpointRequirementsCmd),
+    /// Report the checkpoint capture protocol supported by this CLI
+    #[command(name = "checkpoint-capabilities")]
+    CheckpointCapabilities(CheckpointCapabilitiesCmd),
+
+    #[command(name = "activation-capabilities")]
+    ActivationCapabilities(ActivationCapabilitiesCmd),
+
+    #[command(name = "plan-image-import")]
+    PlanImageImport(PlanImageImportCmd),
+
+    #[command(name = "scratch-plan")]
+    ScratchPlan(ScratchPlanCmd),
+
+    #[command(name = "scratch-inspect")]
+    ScratchInspect(ScratchInspectCmd),
+
+    #[command(name = "scratch-release")]
+    ScratchRelease(ScratchReleaseCmd),
+
+    #[command(name = "initialize-image")]
+    InitializeImage(InitializeImageCmd),
 
     /// Prepare an incremental checkpoint for fast restores without starting a VM
     CheckpointWarm(super::pack::WarmCheckpointCmd),
@@ -558,6 +579,11 @@ pub enum MachineCmd {
 
     /// Browse and transfer files in a running machine
     Files(super::machine_files::FilesCmd),
+    /// Read one bounded regular guest file through a required execution session.
+    ReadFile(super::read_file::ReadFileCmd),
+
+    /// Report guest memory in use and cumulative CPU time through a required execution session.
+    GuestUsage(super::guest_usage::GuestUsageCmd),
 
     /// Synchronize guest-local staged mounts back to their host directories
     Sync(SyncCmd),
@@ -599,6 +625,23 @@ impl MachineCmd {
                 | MachineCmd::SshConfig(_)
                 | MachineCmd::SshProxy(_)
                 | MachineCmd::SshStart(_)
+                | MachineCmd::CheckpointCapabilities(_)
+                | MachineCmd::ActivationCapabilities(_)
+                | MachineCmd::PlanImageImport(_)
+                | MachineCmd::ScratchPlan(_)
+                | MachineCmd::ScratchInspect(_)
+                | MachineCmd::ScratchRelease(_)
+                | MachineCmd::InitializeImage(_)
+                | MachineCmd::Start(StartCmd { supervise: true, .. })
+                | MachineCmd::Exec(ExecCmd { scratch_id: Some(_), .. })
+                | MachineCmd::Cp(CpCmd { scratch_id: Some(_), .. })
+                | MachineCmd::ReadFile(_)
+                | MachineCmd::GuestUsage(_)
+                | MachineCmd::Checkpoint(super::pack::CheckpointCmd { scratch_id: Some(_), .. })
+                | MachineCmd::Create(CreateCmd {
+                    disk_profile: Some(smolvm::data::disk::DiskProfile::PrivateRawV1),
+                    ..
+                })
         ) {
             super::vm_common::cleanup_orphaned_ephemeral_vms();
         }
@@ -615,6 +658,13 @@ impl MachineCmd {
             MachineCmd::Branch(cmd) => cmd.run(),
             MachineCmd::Checkpoint(cmd) => cmd.run(),
             MachineCmd::CheckpointRequirements(cmd) => cmd.run(),
+            MachineCmd::CheckpointCapabilities(cmd) => cmd.run(),
+            MachineCmd::ActivationCapabilities(cmd) => cmd.run(),
+            MachineCmd::PlanImageImport(cmd) => cmd.run(),
+            MachineCmd::ScratchPlan(cmd) => cmd.run(),
+            MachineCmd::ScratchInspect(cmd) => cmd.run(),
+            MachineCmd::ScratchRelease(cmd) => cmd.run(),
+            MachineCmd::InitializeImage(cmd) => cmd.run(),
             MachineCmd::CheckpointPrune(cmd) => cmd.run(),
             MachineCmd::CheckpointLog(cmd) => cmd.run(),
             MachineCmd::CheckpointWarm(cmd) => cmd.run(),
@@ -637,11 +687,721 @@ impl MachineCmd {
             MachineCmd::Cp(cmd) => cmd.run(),
             MachineCmd::Credentials(cmd) => cmd.run(),
             MachineCmd::Files(cmd) => cmd.run(),
+            MachineCmd::ReadFile(cmd) => cmd.run(),
+            MachineCmd::GuestUsage(cmd) => cmd.run(),
             MachineCmd::Sync(cmd) => cmd.run(),
             MachineCmd::Monitor(cmd) => cmd.run(),
             MachineCmd::NetworkTest(cmd) => cmd.run(),
             MachineCmd::DataDir(cmd) => cmd.run(),
         }
+    }
+}
+
+const CHECKPOINT_CAPABILITIES_JSON: &str =
+    r#"{"kind":"smolvm-checkpoint-capabilities","schema":1,"captureBudgetProtocol":1}"#;
+
+#[derive(Args, Debug)]
+pub struct CheckpointCapabilitiesCmd {
+    #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
+    json: bool,
+}
+
+impl CheckpointCapabilitiesCmd {
+    fn run(self) -> smolvm::Result<()> {
+        if self.json {
+            println!("{CHECKPOINT_CAPABILITIES_JSON}");
+            Ok(())
+        } else {
+            Err(smolvm::Error::config(
+                "checkpoint capabilities",
+                "--json is required",
+            ))
+        }
+    }
+}
+
+const ACTIVATION_CAPABILITIES_JSON: &str = concat!(r#"{"kind":"smolvm-activation-capabilities","schema":1,"imageImportProtocol":1,"activationBudgetProtocol":1,"checkpointCaptureBudgetProtocol":1,"executionResultProtocol":2,"nativeScratchProtocol":2,"diskProfile":"private-raw-v1","checkpointRestoreProfile":"private-raw-v1","guestPlatform":""#, smolvm_protocol::native_guest_platform!(), r#"","agentLogPolicy":"discard","diagnosticTerminalProtocol":1,"guestUsageProtocol":1}"#);
+
+#[derive(Args, Debug)]
+pub struct ActivationCapabilitiesCmd {
+    #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
+    json: bool,
+}
+
+impl ActivationCapabilitiesCmd {
+    fn run(self) -> smolvm::Result<()> {
+        if self.json {
+            println!("{ACTIVATION_CAPABILITIES_JSON}");
+            Ok(())
+        } else {
+            Err(smolvm::Error::config(
+                "activation capabilities",
+                "--json is required",
+            ))
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+pub struct ScratchPlanCmd {
+    #[arg(long, required = true)]
+    name: String,
+    #[arg(long, required = true)]
+    scratch_id: String,
+    #[arg(long, default_value = "private-raw-v1")]
+    disk_profile: String,
+    #[arg(long, required = true, value_parser = clap::value_parser!(std::num::NonZeroU64))]
+    activation_budget_bytes: std::num::NonZeroU64,
+    #[arg(long, required = true, value_parser = clap::value_parser!(std::num::NonZeroU64))]
+    capture_budget_bytes: std::num::NonZeroU64,
+    #[arg(long, value_parser = clap::value_parser!(std::num::NonZeroU32), conflicts_with = "from")]
+    mem: Option<std::num::NonZeroU32>,
+    #[arg(long, conflicts_with = "from")]
+    storage: Option<u64>,
+    #[arg(long, conflicts_with = "from")]
+    overlay: Option<u64>,
+    #[arg(long, requires = "from")]
+    at: Option<String>,
+    #[arg(long)]
+    from: Option<PathBuf>,
+    #[arg(long)]
+    source_digest: Option<String>,
+    #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
+    json: bool,
+}
+
+impl ScratchPlanCmd {
+    fn run(self) -> smolvm::Result<()> {
+        if !self.json || self.disk_profile != "private-raw-v1" {
+            return Err(smolvm::Error::config("native scratch plan", "requires --json and private-raw-v1"));
+        }
+        let (storage_bytes, overlay_bytes, ram_bytes, retained_input_checkpoint_bytes) = if let Some(from) = &self.from {
+            let manifest = scratch_checkpoint_manifest(from, self.at.as_deref())?;
+            let checkpoint = manifest.checkpoint.as_ref().ok_or_else(|| {
+                smolvm::Error::config("native scratch plan", "restore input has no live checkpoint state")
+            })?;
+            smolvm::portable_checkpoint::validate_private_raw_restore(
+                checkpoint,
+                self.activation_budget_bytes,
+            )?;
+            let (storage_bytes, overlay_bytes) = smolvm::data::disk::DiskProfile::private_raw_geometry(
+                checkpoint.storage_gib,
+                checkpoint.overlay_gib,
+            )
+            .map_err(|reason| smolvm::Error::config("native scratch plan", reason))?;
+            let ram_bytes = u64::from(checkpoint.memory_mib)
+                .checked_mul(1024 * 1024)
+                .ok_or_else(|| smolvm::Error::config("native scratch plan", "checkpoint RAM geometry overflow"))?;
+            let retained = logical_tree_bytes(&from)?;
+            (storage_bytes, overlay_bytes, ram_bytes, retained)
+        } else {
+            let mem = self.mem.ok_or_else(|| smolvm::Error::config("native scratch plan", "--mem is required for a fresh allocation"))?;
+            let (storage_bytes, overlay_bytes) = smolvm::data::disk::DiskProfile::private_raw_geometry(self.storage, self.overlay)
+                .map_err(|reason| smolvm::Error::config("native scratch plan", reason))?;
+            let ram_bytes = u64::from(mem.get())
+                .checked_mul(1024 * 1024)
+                .ok_or_else(|| smolvm::Error::config("native scratch plan", "RAM geometry overflow"))?;
+            (storage_bytes, overlay_bytes, ram_bytes, 0)
+        };
+        let receipt = smolvm::native_scratch::plan(smolvm::native_scratch::ScratchPlanInput {
+            machine_name: &self.name,
+            scratch_id: &self.scratch_id,
+            storage_bytes,
+            overlay_bytes,
+            ram_bytes,
+            activation_effect_budget_bytes: self.activation_budget_bytes.get(),
+            capture_effect_budget_bytes: self.capture_budget_bytes.get(),
+            retained_input_checkpoint_bytes,
+            source_digest: self.source_digest.as_deref(),
+        })?;
+        println!("{}", serde_json::to_string(&receipt).map_err(|error| smolvm::Error::agent("serialize native scratch plan", error.to_string()))?);
+        Ok(())
+    }
+}
+
+#[derive(Args, Debug)]
+pub struct ScratchInspectCmd {
+    #[arg(long, required = true)]
+    name: String,
+    #[arg(long, required = true)]
+    scratch_id: String,
+    #[arg(long, required = true)]
+    plan_digest: String,
+    #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
+    json: bool,
+}
+
+impl ScratchInspectCmd {
+    fn run(self) -> smolvm::Result<()> {
+        if !self.json {
+            return Err(smolvm::Error::config("native scratch inspect", "requires --json"));
+        }
+        let receipt = smolvm::native_scratch::inspect(&self.name, &self.scratch_id, &self.plan_digest)?;
+        println!("{}", serde_json::to_string(&receipt).map_err(|error| smolvm::Error::agent("serialize native scratch inspection", error.to_string()))?);
+        Ok(())
+    }
+}
+
+#[derive(Args, Debug)]
+pub struct ScratchReleaseCmd {
+    #[arg(long, required = true)]
+    name: String,
+    #[arg(long, required = true)]
+    scratch_id: String,
+    #[arg(long, required = true)]
+    plan_digest: String,
+    #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
+    json: bool,
+}
+
+impl ScratchReleaseCmd {
+    fn run(self) -> smolvm::Result<()> {
+        if !self.json {
+            return Err(smolvm::Error::config("native scratch release", "requires --json"));
+        }
+        let receipt = smolvm::native_scratch::release(&self.name, &self.scratch_id, &self.plan_digest)?;
+        println!("{}", serde_json::to_string(&receipt).map_err(|error| smolvm::Error::agent("serialize native scratch release", error.to_string()))?);
+        Ok(())
+    }
+}
+
+fn scratch_checkpoint_manifest(
+    path: &Path,
+    generation: Option<&str>,
+) -> smolvm::Result<smolvm_pack::PackManifest> {
+    if path.is_dir() {
+        let resolved = smolvm::portable_checkpoint::resolve_generation(path, generation)?;
+        smolvm::checkpoint_store::read_manifest_at(path, resolved.as_deref())
+            .map_err(|error| smolvm::Error::agent("read native scratch checkpoint", error.to_string()))
+    } else {
+        smolvm_pack::packer::read_manifest_from_sidecar(path)
+            .map_err(|error| smolvm::Error::agent("read native scratch checkpoint", error.to_string()))
+    }
+}
+
+fn logical_tree_bytes(path: &Path) -> smolvm::Result<u64> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| smolvm::Error::agent("measure native scratch input", error.to_string()))?;
+    if metadata.file_type().is_symlink() {
+        return Err(smolvm::Error::config("measure native scratch input", "checkpoint input contains a symbolic link"));
+    }
+    if metadata.is_file() {
+        return Ok(metadata.len());
+    }
+    if !metadata.is_dir() {
+        return Err(smolvm::Error::config("measure native scratch input", "checkpoint input contains an unsupported file type"));
+    }
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(path).map_err(|error| smolvm::Error::agent("read native scratch input", error.to_string()))? {
+        let entry = entry.map_err(|error| smolvm::Error::agent("read native scratch input", error.to_string()))?;
+        total = total.checked_add(logical_tree_bytes(&entry.path())?)
+            .ok_or_else(|| smolvm::Error::config("measure native scratch input", "checkpoint input size overflow"))?;
+    }
+    Ok(total)
+}
+
+#[derive(Args, Debug)]
+pub struct PlanImageImportCmd {
+    #[arg(long)]
+    archive: PathBuf,
+
+    #[arg(long)]
+    archive_bytes: u64,
+
+    #[arg(long)]
+    archive_sha256: String,
+
+    #[arg(long)]
+    manifest_digest: String,
+
+    #[arg(long)]
+    config_digest: String,
+
+    #[arg(long, default_value = smolvm_protocol::NATIVE_GUEST_PLATFORM)]
+    platform: String,
+
+    #[arg(long, value_parser = clap::value_parser!(std::num::NonZeroU64))]
+    activation_budget_bytes: std::num::NonZeroU64,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageImportPlanOutput {
+    kind: &'static str,
+    schema: u32,
+    archive_sha256: String,
+    archive_bytes: String,
+    manifest_digest: String,
+    config_digest: String,
+    platform: &'static str,
+    expanded_tar_bytes: String,
+    expanded_file_bytes: String,
+    entry_count: u64,
+    unique_layer_count: u64,
+    required_budget_bytes: String,
+}
+
+struct InspectedImageArchive {
+    archive: std::fs::File,
+    archive_sha256: String,
+    plan: smolvm_oci_layer::OciArchivePlan,
+    required_budget_bytes: u64,
+}
+
+fn inspect_image_archive(
+    path: &Path,
+    archive_bytes: u64,
+    archive_sha256: &str,
+    manifest_digest: &str,
+    config_digest: &str,
+    activation_budget_bytes: std::num::NonZeroU64,
+) -> smolvm::Result<InspectedImageArchive> {
+    if !valid_sha256_digest(archive_sha256)
+        || !valid_sha256_digest(manifest_digest)
+        || !valid_sha256_digest(config_digest)
+        || archive_bytes == 0
+        || archive_bytes > smolvm_protocol::FILE_TRANSFER_MAX_TOTAL
+        || archive_bytes > activation_budget_bytes.get()
+    {
+        return Err(smolvm::Error::config(
+            "plan image import",
+            concat!("archive identity and size must fit the finite ", smolvm_protocol::native_guest_platform!(), " activation budget"),
+        ));
+    }
+    let mut archive = open_activation_archive(path)?;
+    let before = archive
+        .metadata()
+        .map_err(|error| smolvm::Error::agent("inspect OCI archive", error.to_string()))?;
+    if before.len() != archive_bytes {
+        return Err(smolvm::Error::config(
+            "plan image import",
+            "archive size does not match the declared size",
+        ));
+    }
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 1024 * 1024];
+    loop {
+        let count = std::io::Read::read(&mut archive, &mut buffer)
+            .map_err(|error| smolvm::Error::agent("hash OCI archive", error.to_string()))?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    let actual_archive_sha256 = format!("sha256:{:x}", digest.finalize());
+    if actual_archive_sha256 != archive_sha256 {
+        return Err(smolvm::Error::config(
+            "plan image import",
+            "archive SHA-256 does not match the declared digest",
+        ));
+    }
+    let layer_budget = activation_budget_bytes
+        .get()
+        .checked_sub(archive_bytes)
+        .ok_or_else(|| smolvm::Error::config("plan image import", "activation budget is too small"))?;
+    let plan = smolvm_oci_layer::inspect_oci_archive(&mut archive, archive_bytes, layer_budget)
+        .map_err(|error| smolvm::Error::config("plan image import", error.to_string()))?;
+    if plan.manifest_digest != manifest_digest || plan.config_digest != config_digest {
+        return Err(smolvm::Error::config(
+            "plan image import",
+            "archive manifest or config digest does not match the sealed material",
+        ));
+    }
+    let after = archive
+        .metadata()
+        .map_err(|error| smolvm::Error::agent("inspect OCI archive", error.to_string()))?;
+    if !same_file_snapshot(&before, &after) {
+        return Err(smolvm::Error::config(
+            "plan image import",
+            "archive changed while it was being planned",
+        ));
+    }
+    let marker_budget = (plan.unique_layer_count as u64)
+        .checked_mul(22)
+        .ok_or_else(|| smolvm::Error::config("plan image import", "activation size overflow"))?;
+    let metadata_budget = (plan.manifest.len() as u64)
+        .checked_add(plan.config.len() as u64)
+        .and_then(|bytes| bytes.checked_add(marker_budget))
+        .and_then(|bytes| bytes.checked_add(20))
+        .ok_or_else(|| smolvm::Error::config("plan image import", "activation size overflow"))?;
+    let required_budget_bytes = archive_bytes
+        .checked_add(plan.expanded_tar_bytes)
+        .and_then(|bytes| bytes.checked_add(metadata_budget))
+        .ok_or_else(|| smolvm::Error::config("plan image import", "activation size overflow"))?;
+    if required_budget_bytes > activation_budget_bytes.get() {
+        return Err(smolvm::Error::config(
+            "plan image import",
+            format!(
+                "image import requires {required_budget_bytes} bytes, exceeding the {}-byte activation budget",
+                activation_budget_bytes
+            ),
+        ));
+    }
+    std::io::Seek::seek(&mut archive, std::io::SeekFrom::Start(0))
+        .map_err(|error| smolvm::Error::agent("rewind OCI archive", error.to_string()))?;
+    Ok(InspectedImageArchive {
+        archive,
+        archive_sha256: actual_archive_sha256,
+        plan,
+        required_budget_bytes,
+    })
+}
+
+impl PlanImageImportCmd {
+    fn run(self) -> smolvm::Result<()> {
+        if self.platform != smolvm_protocol::NATIVE_GUEST_PLATFORM {
+            return Err(smolvm::Error::config(
+                "plan image import",
+                concat!("platform must match the ", smolvm_protocol::native_guest_platform!(), " activation profile"),
+            ));
+        }
+        let inspected = inspect_image_archive(
+            &self.archive,
+            self.archive_bytes,
+            &self.archive_sha256,
+            &self.manifest_digest,
+            &self.config_digest,
+            self.activation_budget_bytes,
+        )?;
+        let plan = inspected.plan;
+        let output = ImageImportPlanOutput {
+            kind: "smolvm-image-import-plan",
+            schema: 1,
+            archive_sha256: inspected.archive_sha256,
+            archive_bytes: self.archive_bytes.to_string(),
+            manifest_digest: plan.manifest_digest,
+            config_digest: plan.config_digest,
+            platform: smolvm_protocol::NATIVE_GUEST_PLATFORM,
+            expanded_tar_bytes: plan.expanded_tar_bytes.to_string(),
+            expanded_file_bytes: plan.expanded_file_bytes.to_string(),
+            entry_count: plan.entry_count,
+            unique_layer_count: plan.unique_layer_count as u64,
+            required_budget_bytes: inspected.required_budget_bytes.to_string(),
+        };
+        println!(
+            "{}",
+            serde_json::to_string(&output).map_err(|error| {
+                smolvm::Error::agent("serialize image import plan", error.to_string())
+            })?
+        );
+        Ok(())
+    }
+}
+
+#[derive(Args, Debug)]
+pub struct InitializeImageCmd {
+    #[arg(long, required = true)]
+    name: String,
+
+    #[arg(long, required = true)]
+    scratch_id: String,
+
+    #[arg(long, required = true)]
+    scratch_plan_digest: String,
+
+    #[arg(long, required = true)]
+    execution_session: String,
+
+    #[arg(long, required = true)]
+    execution_request: String,
+
+    #[arg(long, required = true)]
+    archive: PathBuf,
+
+    #[arg(long, required = true)]
+    archive_bytes: u64,
+
+    #[arg(long, required = true)]
+    archive_sha256: String,
+
+    #[arg(long, required = true)]
+    manifest_digest: String,
+
+    #[arg(long, required = true)]
+    config_digest: String,
+
+    #[arg(long, default_value = smolvm_protocol::NATIVE_GUEST_PLATFORM)]
+    platform: String,
+
+    #[arg(long, value_parser = clap::value_parser!(std::num::NonZeroU64))]
+    activation_budget_bytes: std::num::NonZeroU64,
+
+    #[arg(long, required = true)]
+    result_fd: i32,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageInitializeOutcome {
+    kind: &'static str,
+    image_reference: String,
+    expanded_bytes: String,
+    layer_count: u64,
+    disk_profile: &'static str,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageInitializeWitness {
+    version: u8,
+    kind: &'static str,
+    request_id: String,
+    machine_name: String,
+    invocation_digest: String,
+    archive_sha256: String,
+    archive_bytes: String,
+    manifest_digest: String,
+    config_digest: String,
+    platform: String,
+    activation_budget_bytes: String,
+    outcome: ImageInitializeOutcome,
+}
+
+impl InitializeImageCmd {
+    fn run(self) -> smolvm::Result<()> {
+        use smolvm_protocol::IMAGE_IMPORT_CAPABILITY;
+        use std::io::Write;
+
+        if self.platform != smolvm_protocol::NATIVE_GUEST_PLATFORM
+            || !crate::cli::exec_result::canonical_request(&self.execution_request)
+        {
+            return Err(smolvm::Error::config(
+                "initialize OCI image",
+                concat!("requires ", smolvm_protocol::native_guest_platform!(), " and a canonical lowercase request UUID"),
+            ));
+        }
+        let mut result_fd = crate::cli::exec_result::open_result_fd(self.result_fd)?;
+        let mut inspected = inspect_image_archive(
+            &self.archive,
+            self.archive_bytes,
+            &self.archive_sha256,
+            &self.manifest_digest,
+            &self.config_digest,
+            self.activation_budget_bytes,
+        )?;
+        let image_reference = format!("local:{}", &self.archive_sha256[7..]);
+        let options = smolvm_protocol::ImageInitializeOptions {
+            request_id: self.execution_request.clone(),
+            archive_sha256: self.archive_sha256.clone(),
+            archive_bytes: self.archive_bytes,
+            manifest_digest: self.manifest_digest.clone(),
+            config_digest: self.config_digest.clone(),
+            platform: self.platform.clone(),
+            activation_budget_bytes: self.activation_budget_bytes.get(),
+        };
+        options
+            .validate()
+            .map_err(|reason| smolvm::Error::config("initialize OCI image", reason))?;
+
+        let db = smolvm::db::SmolvmDb::open()?;
+        let record = db
+            .get_vm(&self.name)?
+            .ok_or_else(|| smolvm::Error::vm_not_found(&self.name))?;
+        validate_bare_private_raw_machine(&record)?;
+        let expected_record = serde_json::to_value(&record)
+            .map_err(|error| smolvm::Error::agent("initialize OCI image", error.to_string()))?;
+        let (manager, mut client, scratch_producer) = vm_common::connect_required_claimed(
+            &Some(self.name.clone()),
+            &self.execution_session,
+            &self.scratch_id,
+            &self.scratch_plan_digest,
+        )?;
+        scratch_producer.require_activation_budget(self.activation_budget_bytes.get())?;
+        let _source_lock = smolvm::agent::fork::lock_fork_source_for_claimed(&self.name)?;
+        manager.detach();
+        if !client.supports_capability(IMAGE_IMPORT_CAPABILITY)? {
+            return Err(smolvm::Error::config(
+                "initialize OCI image",
+                "guest lacks required native-image-import-v1 capability",
+            ));
+        }
+        let guest_receipt = client.initialize_image_from_reader(
+            &mut inspected.archive,
+            options,
+            |_| {},
+        )?;
+        if guest_receipt.expanded_tar_bytes != inspected.plan.expanded_tar_bytes
+            || guest_receipt.expanded_file_bytes != inspected.plan.expanded_file_bytes
+            || guest_receipt.layer_count != inspected.plan.unique_layer_count as u64
+            || guest_receipt.image_reference != image_reference
+        {
+            return Err(smolvm::Error::agent(
+                "initialize OCI image",
+                "guest import receipt differs from the sealed archive plan",
+            ));
+        }
+        let image_info = client
+            .query(&image_reference)?
+            .ok_or_else(|| smolvm::Error::agent("initialize OCI image", "guest image cache is incomplete"))?;
+        let expected_layers = inspected
+            .plan
+            .layers
+            .iter()
+            .map(|layer| layer.digest.clone())
+            .collect::<Vec<_>>();
+        if image_info.reference != image_reference
+            || image_info.digest != self.config_digest
+            || image_info.architecture != smolvm_protocol::NATIVE_GUEST_ARCHITECTURE
+            || image_info.os != "linux"
+            || image_info.layers != expected_layers
+        {
+            return Err(smolvm::Error::agent(
+                "initialize OCI image",
+                "guest image metadata does not match the imported OCI identity",
+            ));
+        }
+
+        let mut update_applied = false;
+        let updated = db.update_vm_durable_native_scratch(&self.name, &scratch_producer.identity, |current| {
+            let current_value = serde_json::to_value(&*current).ok();
+            if current_value.as_ref() != Some(&expected_record) {
+                return;
+            }
+            current.image = Some(image_reference.clone());
+            current.entrypoint = image_info.entrypoint.clone();
+            current.cmd = image_info.cmd.clone();
+            current.env = smolvm::util::parse_env_list(&image_info.env);
+            current.workdir = image_info.workdir.clone();
+            current.user = image_info.user.clone();
+            current.packed_image_on_storage = true;
+            current.source_smolmachine = None;
+            current.source_registry_ref = None;
+            current.init_completed = true;
+            update_applied = true;
+        })?;
+        if !update_applied || updated.is_none() {
+            return Err(smolvm::Error::agent_conflict(
+                "initialize OCI image",
+                "machine identity changed before image promotion",
+            ));
+        }
+
+        let invocation = serde_json::to_vec(&(
+            "native-image-initialize-v1",
+            &self.name,
+            &self.archive_sha256,
+            self.archive_bytes.to_string(),
+            &self.manifest_digest,
+            &self.config_digest,
+            &self.platform,
+            self.activation_budget_bytes.get().to_string(),
+            "private-raw-v1",
+        ))
+        .map_err(|error| smolvm::Error::agent("initialize OCI image", error.to_string()))?;
+        let witness = ImageInitializeWitness {
+            version: 1,
+            kind: "machine-image-initialized",
+            request_id: self.execution_request,
+            machine_name: self.name,
+            invocation_digest: format!("sha256:{:x}", Sha256::digest(invocation)),
+            archive_sha256: self.archive_sha256,
+            archive_bytes: self.archive_bytes.to_string(),
+            manifest_digest: self.manifest_digest,
+            config_digest: self.config_digest,
+            platform: self.platform,
+            activation_budget_bytes: self.activation_budget_bytes.get().to_string(),
+            outcome: ImageInitializeOutcome {
+                kind: "initialized",
+                image_reference,
+                expanded_bytes: guest_receipt.expanded_tar_bytes.to_string(),
+                layer_count: guest_receipt.layer_count,
+                disk_profile: "private-raw-v1",
+            },
+        };
+        let mut bytes = serde_json::to_vec(&witness)
+            .map_err(|error| smolvm::Error::agent("initialize OCI image", error.to_string()))?;
+        bytes.push(b'\n');
+        if bytes.len() > 4096 {
+            return Err(smolvm::Error::agent(
+                "initialize OCI image",
+                "result receipt exceeds 4096 bytes",
+            ));
+        }
+        result_fd.write_all(&bytes)?;
+        result_fd.flush()?;
+        Ok(())
+    }
+}
+
+fn validate_bare_private_raw_machine(record: &smolvm::config::VmRecord) -> smolvm::Result<()> {
+    if record.state != smolvm::config::RecordState::Running
+        || record.pid.is_none()
+        || record.disk_profile != Some(smolvm::data::disk::DiskProfile::PrivateRawV1)
+        || record.image.is_some()
+        || record.init_completed
+        || !record.init.is_empty()
+        || !record.env.is_empty()
+        || !record.secret_refs.is_empty()
+        || record.credential_policy.is_some()
+        || !record.credential_placeholders.is_empty()
+        || record.packed_image_on_storage
+        || record.source_smolmachine.is_some()
+        || record.source_registry_ref.is_some()
+        || !record.entrypoint.is_empty()
+        || !record.cmd.is_empty()
+        || record.workdir.is_some()
+        || record.user.is_some()
+        || record.cache_disk.is_some()
+        || !record.disks.is_empty()
+        || !record.disk_volumes.is_empty()
+        || !record.mounts.is_empty()
+        || !record.staged_mounts.is_empty()
+        || !record.remote_volumes.is_empty()
+        || record.forkable
+        || record.paused_checkpoint.is_some()
+    {
+        return Err(smolvm::Error::config(
+            "initialize OCI image",
+            "machine must be a running, bare private-raw-v1 VM with no prior image or workload state",
+        ));
+    }
+    Ok(())
+}
+
+fn valid_sha256_digest(value: &str) -> bool {
+    value
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()))
+}
+
+fn open_activation_archive(path: &Path) -> smolvm::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|error| smolvm::Error::agent("open OCI archive", error.to_string()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| smolvm::Error::agent("inspect OCI archive", error.to_string()))?;
+    if !metadata.is_file() {
+        return Err(smolvm::Error::config(
+            "plan image import",
+            "archive must be a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn same_file_snapshot(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        before.dev() == after.dev()
+            && before.ino() == after.ino()
+            && before.ctime() == after.ctime()
+            && before.ctime_nsec() == after.ctime_nsec()
+    }
+    #[cfg(not(unix))]
+    {
+        true
     }
 }
 
@@ -1935,6 +2695,7 @@ impl RunCmd {
         } else {
             smolvm::util::generate_machine_name()
         };
+        let _scratch_access = smolvm::native_scratch::acquire_unclaimed_access(&vm_name)?;
 
         if self.name.is_some() && vm_name != "default" && self.detach {
             let config = smolvm::config::SmolvmConfig::load()?;
@@ -3040,6 +3801,18 @@ impl RunCmd {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn image_commands_default_to_the_native_guest_platform() {
+        use clap::Args;
+        for command in [
+            super::PlanImageImportCmd::augment_args(clap::Command::new("plan")),
+            super::InitializeImageCmd::augment_args(clap::Command::new("initialize")),
+        ] {
+            let platform = command.get_arguments().find(|arg| arg.get_id() == "platform").unwrap();
+            assert_eq!(platform.get_default_values(), &[std::ffi::OsStr::new(smolvm_protocol::NATIVE_GUEST_PLATFORM)]);
+        }
+    }
+
+    #[test]
     fn run_needs_host_fetch_matches_machine_start_for_no_net_and_egress_policies() {
         // No outbound network (e.g. no --net): the guest cannot pull, so the host must fetch.
         assert!(super::run_egress_needs_host_fetch(
@@ -3223,6 +3996,165 @@ mod tests {
         };
         assert!(status.name.is_none());
         assert!(parse(&["machine", "delete", "-f"]).is_err());
+    }
+
+    #[test]
+    fn standalone_checkpoint_requires_a_finite_capture_budget() {
+        use clap::Parser;
+        #[derive(Debug, Parser)]
+        struct Harness {
+            #[command(subcommand)]
+            cmd: super::MachineCmd,
+        }
+        let arguments = ["machine", "checkpoint", "--name", "source", "--output", "state.checkpoint"];
+        let error = Harness::try_parse_from(arguments).unwrap_err();
+        assert!(error.to_string().contains("--capture-budget-bytes"));
+        assert!(Harness::try_parse_from([
+            "machine",
+            "checkpoint",
+            "--name",
+            "source",
+            "--output",
+            "state.checkpoint",
+            "--capture-budget-bytes",
+            "64",
+        ]).is_ok());
+        assert!(Harness::try_parse_from([
+            "machine",
+            "checkpoint",
+            "--name",
+            "source",
+            "--output",
+            "state.checkpoint",
+            "--capture-budget-bytes",
+            "0",
+        ]).is_err());
+    }
+
+    #[test]
+    fn interactive_protocol_requires_a_claim_and_excludes_terminal_modes() {
+        use clap::Parser;
+        #[derive(Debug, Parser)]
+        struct Harness {
+            #[command(subcommand)]
+            cmd: super::MachineCmd,
+        }
+
+        let base = [
+            "machine",
+            "exec",
+            "--interactive-protocol",
+            "1",
+            "--name",
+            "runner",
+            "--execution-session",
+            "0123456789abcdef0123456789abcdef",
+            "--scratch-id",
+            "01928b7a-1111-7000-8000-000000000001",
+            "--scratch-plan-digest",
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ];
+        let parse = |extra: &[&str]| {
+            let mut args = base.to_vec();
+            args.extend_from_slice(extra);
+            args.extend_from_slice(&["--", "/bin/bash"]);
+            Harness::try_parse_from(args)
+        };
+
+        assert!(parse(&[]).is_ok());
+        assert!(parse(&["--interactive"]).is_err());
+        assert!(parse(&["--tty"]).is_err());
+        assert!(parse(&["--stream"]).is_err());
+        assert!(parse(&["--detach"]).is_err());
+        assert!(parse(&["--timeout", "1s"]).is_err());
+        assert!(parse(&["--execution-request", "01928b7a-1111-7000-8000-000000000002", "--result-fd", "4"]).is_err());
+        assert!(parse(&["--execution-request", "01928b7a-1111-7000-8000-000000000002", "--result-fd", "4", "--result-version", "2"]).is_err());
+        assert!(Harness::try_parse_from([
+            "machine",
+            "exec",
+            "--interactive-protocol",
+            "1",
+            "--",
+            "/bin/bash",
+        ]).is_err());
+        assert!(Harness::try_parse_from([
+            "machine",
+            "exec",
+            "--interactive-protocol",
+            "1",
+            "--scratch-id",
+            "01928b7a-1111-7000-8000-000000000001",
+            "--scratch-plan-digest",
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--",
+            "/bin/bash",
+        ]).is_err());
+        let invalid_version = [
+            "machine",
+            "exec",
+            "--interactive-protocol",
+            "2",
+            "--name",
+            "runner",
+            "--execution-session",
+            "0123456789abcdef0123456789abcdef",
+            "--scratch-id",
+            "01928b7a-1111-7000-8000-000000000001",
+            "--scratch-plan-digest",
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--",
+            "/bin/bash",
+        ];
+        assert!(Harness::try_parse_from(invalid_version).is_err());
+    }
+
+    #[test]
+    fn checkpoint_capability_and_pause_commands_require_explicit_protocol_inputs() {
+        use clap::Parser;
+        #[derive(Debug, Parser)]
+        struct Harness {
+            #[command(subcommand)]
+            cmd: super::MachineCmd,
+        }
+
+        assert!(Harness::try_parse_from(["machine", "checkpoint-capabilities"]).is_err());
+        assert!(Harness::try_parse_from([
+            "machine",
+            "checkpoint-capabilities",
+            "--json",
+        ])
+        .is_ok());
+        assert_eq!(
+            super::CHECKPOINT_CAPABILITIES_JSON,
+            r#"{"kind":"smolvm-checkpoint-capabilities","schema":1,"captureBudgetProtocol":1}"#
+        );
+        assert!(Harness::try_parse_from(["machine", "pause", "--name", "source"]).is_err());
+        assert!(Harness::try_parse_from([
+            "machine",
+            "pause",
+            "--name",
+            "source",
+            "--capture-budget-bytes",
+            "100",
+        ])
+        .is_ok());
+        assert!(Harness::try_parse_from([
+            "machine",
+            "pause",
+            "--name",
+            "source",
+            "--capture-budget-bytes",
+            "0",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn activation_capability_advertises_diagnostic_terminal_and_guest_usage_protocols() {
+        assert_eq!(
+            super::ACTIVATION_CAPABILITIES_JSON,
+            format!(r#"{{"kind":"smolvm-activation-capabilities","schema":1,"imageImportProtocol":1,"activationBudgetProtocol":1,"checkpointCaptureBudgetProtocol":1,"executionResultProtocol":2,"nativeScratchProtocol":2,"diskProfile":"private-raw-v1","checkpointRestoreProfile":"private-raw-v1","guestPlatform":"{}","agentLogPolicy":"discard","diagnosticTerminalProtocol":1,"guestUsageProtocol":1}}"#, smolvm_protocol::NATIVE_GUEST_PLATFORM)
+        );
     }
 
     #[test]
@@ -3867,6 +4799,94 @@ mod tests {
             panic!("expected machine create");
         };
         assert!(!cmd.keep_identity);
+    }
+
+    #[test]
+    fn private_raw_fresh_create_does_not_accept_an_unused_activation_budget() {
+        let cli = TestMachineCli::try_parse_from([
+            "machine",
+            "create",
+            "--name",
+            "bare",
+            "--disk-profile",
+            "private-raw-v1",
+        ])
+        .unwrap();
+        let MachineCmd::Create(cmd) = cli.command else {
+            panic!("expected machine create");
+        };
+        assert!(cmd.activation_budget_bytes.is_none());
+
+        let cli = TestMachineCli::try_parse_from([
+            "machine",
+            "create",
+            "--name",
+            "bare",
+            "--disk-profile",
+            "private-raw-v1",
+            "--activation-budget-bytes",
+            "1024",
+        ])
+        .unwrap();
+        let MachineCmd::Create(cmd) = cli.command else {
+            panic!("expected machine create");
+        };
+        assert!(cmd.run().is_err());
+    }
+
+    #[test]
+    fn private_raw_fresh_create_rejects_host_secret_and_proxy_inputs() {
+        for option in [
+            ["--secret-env", "TOKEN=HOST_TOKEN"],
+            ["--secret-file", "TOKEN=/private/token"],
+            ["--secret-keychain", "TOKEN=service"],
+            ["--use-host-proxy", ""],
+            ["--trust-host-certs", ""],
+        ] {
+            let mut args = vec![
+                "machine",
+                "create",
+                "--name",
+                "bare",
+                "--disk-profile",
+                "private-raw-v1",
+            ];
+            args.push(option[0]);
+            if !option[1].is_empty() {
+                args.push(option[1]);
+            }
+            let cli = TestMachineCli::try_parse_from(args).unwrap();
+            let MachineCmd::Create(cmd) = cli.command else {
+                panic!("expected machine create");
+            };
+            assert!(cmd.run().is_err(), "{} must be rejected", option[0]);
+        }
+    }
+
+    #[test]
+    fn image_import_plan_rejects_archives_larger_than_guest_transfer_limit_before_open() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        assert!(super::inspect_image_archive(
+            std::path::Path::new("missing.oci.tar"),
+            smolvm_protocol::FILE_TRANSFER_MAX_TOTAL + 1,
+            &digest,
+            &digest,
+            &digest,
+            std::num::NonZeroU64::new(smolvm_protocol::FILE_TRANSFER_MAX_TOTAL + 1).unwrap(),
+        )
+        .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn image_import_archive_open_rejects_symlink_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("image.oci.tar");
+        let link = directory.path().join("image-link.oci.tar");
+        std::fs::write(&target, b"archive").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(super::open_activation_archive(&link).is_err());
     }
 
     #[test]
@@ -5336,6 +6356,44 @@ fn persistent_overlay_owner_for_record(
 ///   smolvm machine exec -it -- /bin/sh
 #[derive(Args, Debug)]
 pub struct ExecCmd {
+    #[arg(long, requires = "execution_session")]
+    pub scratch_id: Option<String>,
+
+    #[arg(long, requires = "scratch_id")]
+    pub scratch_plan_digest: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "VERSION",
+        help = "Use channel-driven terminal I/O protocol version 1",
+        value_parser = clap::value_parser!(u8).range(1..=1),
+        requires_all = ["execution_session", "scratch_id", "scratch_plan_digest"],
+        conflicts_with_all = [
+            "interactive",
+            "tty",
+            "stream",
+            "detach",
+            "execution_request",
+            "result_fd",
+            "result_version",
+            "timeout"
+        ]
+    )]
+    pub interactive_protocol: Option<u8>,
+
+    /// Bind a trusted terminal result to a canonical lowercase request UUID.
+    #[arg(long, requires_all = ["execution_session", "result_fd"], conflicts_with_all = ["interactive", "tty", "stream", "detach"])]
+    pub execution_request: Option<String>,
+
+    /// Write the bounded native result witness on private inherited fd 4.
+    #[arg(long, requires = "execution_request")]
+    pub result_fd: Option<i32>,
+    /// Use typed timeout outcomes in the fd 4 result witness.
+    #[arg(long, requires = "result_fd", value_parser = clap::value_parser!(u8).range(2..=2))]
+    pub result_version: Option<u8>,
+    /// Require the acknowledged fresh native execution session; never start a VM.
+    #[arg(long, value_name = "SESSION")]
+    pub execution_session: Option<String>,
     /// Command and arguments to execute
     #[arg(trailing_var_arg = true, required = true, value_name = "COMMAND")]
     pub command: Vec<String>,
@@ -5403,7 +6461,40 @@ pub struct ExecCmd {
 
 impl ExecCmd {
     pub fn run(self) -> smolvm::Result<()> {
-        let (manager, mut client) = vm_common::connect_after_startup(&self.name)?;
+        #[cfg(not(unix))]
+        if self.interactive_protocol.is_some() {
+            return Err(super::terminal_protocol::unsupported());
+        }
+        let mut _legacy_scratch_access = if self.scratch_id.is_none() {
+            let name = self.name.as_deref().unwrap_or("default");
+            Some(smolvm::native_scratch::acquire_unclaimed_access(name)?)
+        } else {
+            None
+        };
+        let mut result_witness = super::exec_result::ExecResult::prepare(&self)?;
+        let mut _scratch_producer = None;
+        let (manager, mut client) = match (&self.execution_session, &self.scratch_id, &self.scratch_plan_digest) {
+            (Some(session), Some(scratch_id), Some(plan_digest)) => {
+                let (manager, client, producer) = vm_common::connect_required_claimed(&self.name, session, scratch_id, plan_digest)?;
+                _scratch_producer = Some(producer);
+                (manager, client)
+            }
+            (Some(session), None, None) => {
+                vm_common::connect_required(&self.name, session)?
+            }
+            (None, None, None) => {
+                vm_common::connect_after_startup(&self.name)?
+            }
+            _ => return Err(smolvm::Error::config("machine exec", "scratch id and plan digest require the matching execution session")),
+        };
+        if self.result_version == Some(2)
+            && !client.supports_capability(smolvm_protocol::EXECUTION_RESULT_V2_CAPABILITY)?
+        {
+            return Err(smolvm::Error::config(
+                "execution result v2",
+                "the connected guest does not advertise typed execution results",
+            ));
+        }
 
         // Detach immediately — exec never owns the VM lifecycle. Without this,
         // any early return (failed exec, timeout, client signal) triggers
@@ -5509,6 +6600,24 @@ impl ExecCmd {
                 println!("{pid}");
                 return Ok(());
             }
+            if self.interactive_protocol.is_some() {
+                let config = smolvm::agent::RunConfig::new(image, self.command.clone())
+                    .with_env(defaults.env.clone())
+                    .with_workdir(defaults.workdir.clone())
+                    .with_user(defaults.user.clone())
+                    .with_mounts(mount_bindings)
+                    .with_s3_volumes(exec_s3_volumes.clone())
+                    .with_tty(true)
+                    .with_persistent_overlay(Some(overlay_owner.clone()));
+                return match super::terminal_protocol::run_session(|input, on_output| {
+                    client.run_interactive_io_outcome(config, input, on_output)
+                })? {
+                    smolvm::agent::InteractiveSessionOutcome::Exited(exit_code) => {
+                        std::process::exit(exit_code)
+                    }
+                    smolvm::agent::InteractiveSessionOutcome::Disconnected => Ok(()),
+                };
+            }
             if self.interactive || self.tty {
                 let config = smolvm::agent::RunConfig::new(image, self.command.clone())
                     .with_env(defaults.env.clone())
@@ -5550,7 +6659,25 @@ impl ExecCmd {
                 .with_s3_volumes(exec_s3_volumes.clone())
                 .with_persistent_overlay(Some(overlay_owner))
                 .with_workload_user(workload_user.clone());
-            let (exit_code, stdout, stderr) = client.run_non_interactive(config)?;
+            let (outcome, exit_code, stdout, stderr) = if self.result_version == Some(2) {
+                let (outcome, stdout, stderr) = client.run_non_interactive_result_v2(config)?;
+                let exit_code = match outcome {
+                    smolvm_protocol::ExecutionOutcome::GuestExit { exit_code } => exit_code,
+                    smolvm_protocol::ExecutionOutcome::TimedOut => 124,
+                };
+                (Some(outcome), exit_code, stdout, stderr)
+            } else {
+                let (exit_code, stdout, stderr) = client.run_non_interactive(config)?;
+                (None, exit_code, stdout, stderr)
+            };
+            if let Some(witness) = &mut result_witness {
+                if let Some(outcome) = outcome {
+                    witness.finish_outcome(outcome, &stdout, &stderr)?;
+                } else {
+                    witness.finish(exit_code, &stdout, &stderr)?;
+                }
+                std::process::exit(exit_code);
+            }
             vm_common::print_output_and_exit(&manager, exit_code, &stdout, &stderr);
         } else {
             // Bare VM: exec directly in the VM rootfs. Its agent runs every
@@ -5584,6 +6711,23 @@ impl ExecCmd {
                 println!("{pid}");
                 return Ok(());
             }
+            if self.interactive_protocol.is_some() {
+                return match super::terminal_protocol::run_session(|input, on_output| {
+                    client.vm_exec_interactive_io_outcome(
+                        self.command.clone(),
+                        env.clone(),
+                        workdir.clone(),
+                        true,
+                        input,
+                        on_output,
+                    )
+                })? {
+                    smolvm::agent::InteractiveSessionOutcome::Exited(exit_code) => {
+                        std::process::exit(exit_code)
+                    }
+                    smolvm::agent::InteractiveSessionOutcome::Disconnected => Ok(()),
+                };
+            }
             if self.interactive || self.tty {
                 let exit_code = client.vm_exec_interactive(
                     self.command.clone(),
@@ -5608,13 +6752,37 @@ impl ExecCmd {
                 std::process::exit(printer.exit_code);
             }
 
-            let (exit_code, stdout, stderr) = client.vm_exec(
-                self.command.clone(),
-                env,
-                workdir.clone(),
-                self.timeout,
-                None,
-            )?;
+            let (outcome, exit_code, stdout, stderr) = if self.result_version == Some(2) {
+                let (outcome, stdout, stderr) = client.vm_exec_result_v2(
+                    self.command.clone(),
+                    env.clone(),
+                    workdir.clone(),
+                    self.timeout,
+                    None,
+                )?;
+                let exit_code = match outcome {
+                    smolvm_protocol::ExecutionOutcome::GuestExit { exit_code } => exit_code,
+                    smolvm_protocol::ExecutionOutcome::TimedOut => 124,
+                };
+                (Some(outcome), exit_code, stdout, stderr)
+            } else {
+                let (exit_code, stdout, stderr) = client.vm_exec(
+                    self.command.clone(),
+                    env,
+                    workdir.clone(),
+                    self.timeout,
+                    None,
+                )?;
+                (None, exit_code, stdout, stderr)
+            };
+            if let Some(witness) = &mut result_witness {
+                if let Some(outcome) = outcome {
+                    witness.finish_outcome(outcome, &stdout, &stderr)?;
+                } else {
+                    witness.finish(exit_code, &stdout, &stderr)?;
+                }
+                std::process::exit(exit_code);
+            }
             vm_common::print_output_and_exit(&manager, exit_code, &stdout, &stderr);
         }
     }
@@ -5682,6 +6850,13 @@ impl ShellCmd {
     pub fn run(self) -> smolvm::Result<()> {
         // Delegate to exec with -it -- /bin/sh
         ExecCmd {
+            scratch_id: None,
+            scratch_plan_digest: None,
+            interactive_protocol: None,
+            execution_request: None,
+            result_fd: None,
+            result_version: None,
+            execution_session: None,
             command: vec!["/bin/sh".to_string()],
             name: self.name,
             workdir: None,
@@ -5718,6 +6893,30 @@ pub struct CreateCmd {
     /// Restore cache used when `--from` names a stored checkpoint.
     #[command(flatten)]
     pub restore_cache: super::pack::RestoreCacheArgs,
+
+    #[arg(long)]
+    pub disk_profile: Option<smolvm::data::disk::DiskProfile>,
+
+    #[arg(long, requires_all = ["scratch_incarnation", "scratch_plan_digest", "scratch_activation_budget_bytes", "scratch_capture_budget_bytes"])]
+    pub scratch_id: Option<String>,
+
+    #[arg(long, requires = "scratch_id")]
+    pub scratch_incarnation: Option<String>,
+
+    #[arg(long, requires = "scratch_id")]
+    pub scratch_plan_digest: Option<String>,
+
+    #[arg(long, requires = "scratch_id", value_parser = clap::value_parser!(std::num::NonZeroU64))]
+    pub scratch_activation_budget_bytes: Option<std::num::NonZeroU64>,
+
+    #[arg(long, requires = "scratch_id", value_parser = clap::value_parser!(std::num::NonZeroU64))]
+    pub scratch_capture_budget_bytes: Option<std::num::NonZeroU64>,
+
+    #[arg(long, requires = "scratch_id")]
+    pub scratch_source_digest: Option<String>,
+
+    #[arg(long = "activation-budget-bytes", value_parser = clap::value_parser!(std::num::NonZeroU64))]
+    pub activation_budget_bytes: Option<std::num::NonZeroU64>,
 
     /// With `--from` a checkpoint: keep the hostname and machine ID it was
     /// saved with instead of giving the new machine its own identity. For
@@ -6255,6 +7454,67 @@ impl CreateCmd {
     /// without reporting it. Front ends that wrap `machine create` (the `smol`
     /// CLI) call this so every option takes the one path.
     pub fn create(mut self) -> smolvm::Result<smolvm::VmRecord> {
+        let name = self
+            .name
+            .clone()
+            .unwrap_or_else(smolvm::util::generate_machine_name);
+        let _scratch_access = if self.scratch_id.is_none() {
+            Some(smolvm::native_scratch::acquire_unclaimed_access(&name)?)
+        } else {
+            None
+        };
+        self.name = Some(name);
+        if self.activation_budget_bytes.is_some()
+            && (self.disk_profile != Some(smolvm::data::disk::DiskProfile::PrivateRawV1)
+                || self.from.is_none())
+        {
+            return Err(smolvm::Error::config(
+                "create machine",
+                "--activation-budget-bytes applies only to private-raw-v1 checkpoint restore",
+            ));
+        }
+        if self.disk_profile == Some(smolvm::data::disk::DiskProfile::PrivateRawV1)
+            && self.from.is_none()
+        {
+            smolvm::data::disk::DiskProfile::private_raw_geometry(self.storage, self.overlay)
+                .map_err(|reason| {
+                    smolvm::Error::config("validate private raw geometry", reason)
+                })?;
+        }
+        if self.disk_profile == Some(smolvm::data::disk::DiskProfile::PrivateRawV1)
+            && self.from.is_none()
+            && (self.image.is_some()
+                || self.smolfile.is_some()
+                || !self.init.is_empty()
+                || !self.command.is_empty()
+                || !self.env.is_empty()
+                || self.workdir.is_some()
+                || self.user.is_some()
+                || !self.credential.is_empty()
+                || !self.secret_env.is_empty()
+                || !self.secret_file.is_empty()
+                || !self.secret_keychain.is_empty()
+                || self.use_host_proxy
+                || self.trust_host_certs
+                || !self.volume.is_empty()
+                || !self.disk.is_empty()
+                || self.cache_disk.is_some()
+                || self.allow_system_mounts
+                || self.gpu
+                || self.gpu_vram_mib.is_some()
+                || self.nested_virt
+                || self.rosetta
+                || self.cuda
+                || self.ssh_agent
+                || self.docker_socket
+                || !self.expose_socket.is_empty()
+                || !self.mount_socket.is_empty())
+        {
+            return Err(smolvm::Error::config(
+                "create private-raw-v1 machine",
+                "fresh private-raw-v1 creation only accepts a bare machine without image, init, mounts, or extra devices",
+            ));
+        }
         let host = crate::cli::host_network::HostNetwork::resolve(
             self.use_host_proxy,
             self.trust_host_certs,
@@ -6342,8 +7602,8 @@ impl CreateCmd {
             .name
             .clone()
             .unwrap_or_else(smolvm::util::generate_machine_name);
-        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut record = resolved.to_record(&name)?;
+        record.disk_profile = self.disk_profile;
         vm_common::warn_record_hosts_blocked_by_private_floor(&record);
         // A disk on a volume can be waiting on the store for a block. With the
         // synchronous engine every other request to that disk waits behind it;
@@ -6428,16 +7688,119 @@ impl CreateCmd {
         for mount in &volume_mounts {
             smolvm::mighty_volume::ensure_daemon(&mount.volume.daemon_dir)?;
         }
-        let reservation = vm_common::CreateVmReservation::reserve(&name)?;
+        let scratch_create = match (
+            self.scratch_id.clone(),
+            self.scratch_incarnation.clone(),
+            self.scratch_plan_digest.clone(),
+            self.scratch_activation_budget_bytes,
+            self.scratch_capture_budget_bytes,
+        ) {
+            (None, None, None, None, None) => None,
+            (Some(scratch_id), Some(incarnation), Some(plan_digest), Some(activation), Some(capture)) => {
+                Some(vm_common::NativeScratchCreate {
+                    scratch_id,
+                    incarnation,
+                    plan_digest,
+                    activation_effect_budget_bytes: activation.get(),
+                    capture_effect_budget_bytes: capture.get(),
+                    retained_input_checkpoint_bytes: 0,
+                    source_digest: self.scratch_source_digest.clone(),
+                })
+            }
+            _ => {
+                return Err(smolvm::Error::config(
+                    "create native scratch machine",
+                    "scratch identity and effect budgets must be supplied together",
+                ));
+            }
+        };
+        #[cfg(unix)]
+        if record.disk_profile == Some(smolvm::data::disk::DiskProfile::PrivateRawV1)
+            && !volume_mounts.is_empty()
+        {
+            return Err(smolvm::Error::config(
+                "create private raw machine",
+                "named volumes are incompatible with private-raw-v1",
+            ));
+        }
+        let (reservation, scratch_allocation) = match &scratch_create {
+            None => (vm_common::CreateVmReservation::reserve(&name)?, None),
+            Some(scratch) => {
+                if !vm_common::native_scratch_start_record_valid(&record, false)
+                    || record.disk_profile != Some(smolvm::data::disk::DiskProfile::PrivateRawV1)
+                    || record.image.is_some()
+                    || !record.init.is_empty()
+                    || record.source_smolmachine.is_some()
+                {
+                    return Err(smolvm::Error::config(
+                        "create native scratch machine",
+                        "claimed fresh create requires a bare private-raw-v1 machine",
+                    ));
+                }
+                let (storage_bytes, overlay_bytes) = smolvm::data::disk::DiskProfile::private_raw_geometry(
+                    record.storage_gb,
+                    record.overlay_gb,
+                )
+                .map_err(|reason| smolvm::Error::config("validate private raw geometry", reason))?;
+                let ram_bytes = u64::from(record.mem)
+                    .checked_mul(1024 * 1024)
+                    .ok_or_else(|| smolvm::Error::config("create native scratch machine", "RAM geometry overflow"))?;
+                let identity = smolvm::config::NativeScratchIdentity {
+                    scratch_id: scratch.scratch_id.clone(),
+                    incarnation: scratch.incarnation.clone(),
+                    plan_digest: scratch.plan_digest.clone(),
+                };
+                let input = crate::native_scratch::ScratchPlanInput {
+                    machine_name: &name,
+                    scratch_id: &scratch.scratch_id,
+                    storage_bytes,
+                    overlay_bytes,
+                    ram_bytes,
+                    activation_effect_budget_bytes: scratch.activation_effect_budget_bytes,
+                    capture_effect_budget_bytes: scratch.capture_effect_budget_bytes,
+                    retained_input_checkpoint_bytes: scratch.retained_input_checkpoint_bytes,
+                    source_digest: scratch.source_digest.as_deref(),
+                };
+                let lock = crate::native_scratch::acquire_create_lock(&name)?;
+                let token = smolvm::db::SmolvmDb::create_reservation_token();
+                let reservation = vm_common::CreateVmReservation::reserve_with_token(&name, token.clone())?;
+                let allocation = crate::native_scratch::create_allocation(
+                    input,
+                    identity.clone(),
+                    token,
+                    lock,
+                )?;
+                record.native_scratch = Some(identity);
+                (reservation, Some(allocation))
+            }
+        };
         // Written before the machine is published, so its first launch already
         // finds its volumes.
         #[cfg(unix)]
         if !volume_mounts.is_empty() {
-            let dir = smolvm::agent::vm_data_dir(&name);
-            std::fs::create_dir_all(&dir)?;
+            let dir = reservation.lease.prepare_data_dir()?;
             smolvm::mighty_volume::record_mounts(&dir, &volume_mounts)?;
         }
+        if record.disk_profile == Some(smolvm::data::disk::DiskProfile::PrivateRawV1) {
+            if let Some(identity) = &record.native_scratch {
+                AgentManager::for_claimed_private_raw_vm(
+                    &reservation.lease,
+                    record.storage_gb,
+                    record.overlay_gb,
+                    identity,
+                )?;
+            } else {
+                AgentManager::for_new_private_raw_vm(
+                    &reservation.lease,
+                    record.storage_gb,
+                    record.overlay_gb,
+                )?;
+            }
+        }
         reservation.commit(&record)?;
+        if let Some(allocation) = scratch_allocation {
+            allocation.retain();
+        }
         Ok(record)
     }
 
@@ -6473,6 +7836,15 @@ impl CreateCmd {
             // How a stored checkpoint is fetched, not what the machine is.
             restore_cache: _,
             keep_identity,
+            // Private-raw restore handling happens in `run_from_smolmachine`.
+            disk_profile: _,
+            activation_budget_bytes: _,
+            scratch_id: _,
+            scratch_incarnation: _,
+            scratch_plan_digest: _,
+            scratch_activation_budget_bytes: _,
+            scratch_capture_budget_bytes: _,
+            scratch_source_digest: _,
             // The machine's name is not an option of it.
             name: _,
             // Where the storage disk lives is recorded in the machine's
@@ -6740,9 +8112,56 @@ impl CreateCmd {
                 sidecar_path,
             )?)
         };
+        let private_restore =
+            if self.disk_profile == Some(smolvm::data::disk::DiskProfile::PrivateRawV1) {
+                let budget_limit = self.activation_budget_bytes.ok_or_else(|| {
+                    smolvm::Error::config(
+                        "restore private-raw-v1 checkpoint",
+                        "--activation-budget-bytes is required",
+                    )
+                })?;
+                let preflight_generation = smolvm::portable_checkpoint::resolve_generation(
+                    sidecar_path,
+                    self.at.as_deref(),
+                )?;
+                let preflight_manifest = if footer.is_some() {
+                    smolvm_pack::packer::read_manifest_from_sidecar(sidecar_path)
+                        .map_err(|error| {
+                            smolvm::Error::agent("read .smolmachine", error.to_string())
+                        })?
+                } else {
+                    smolvm::checkpoint_store::read_manifest_at(
+                        sidecar_path,
+                        preflight_generation.as_deref(),
+                    )
+                    .map_err(|error| {
+                        smolvm::Error::agent("read stored checkpoint", error.to_string())
+                    })?
+                };
+                let checkpoint = preflight_manifest.checkpoint.as_ref().ok_or_else(|| {
+                    smolvm::Error::config(
+                        "create private-raw-v1 machine",
+                        "this profile accepts a bare fresh machine or a supported live checkpoint",
+                    )
+                })?;
+                smolvm::portable_checkpoint::validate_private_raw_restore(
+                    checkpoint,
+                    budget_limit,
+                )?;
+                let assets = smolvm::portable_checkpoint::private_raw_restore_assets(checkpoint)?;
+                Some((
+                    checkpoint.clone(),
+                    assets,
+                    smolvm_protocol::ByteBudget::new(budget_limit),
+                    preflight_generation,
+                ))
+            } else {
+                None
+            };
         // A delta carries only changed objects. Complete it from the held base
         // before the stored-checkpoint path attempts to materialize its files.
-        let imported = if footer.is_some()
+        let imported = if private_restore.is_none()
+            && footer.is_some()
             && smolvm_pack::packer::read_manifest_from_sidecar(sidecar_path)
                 .map_err(|e| smolvm::Error::agent("read .smolmachine", e.to_string()))?
                 .checkpoint
@@ -6755,7 +8174,7 @@ impl CreateCmd {
         };
         // A verified single file carrying its history unpacks into a directory
         // checkpoint; everything below then follows the stored-checkpoint path.
-        let unpacked = if footer.is_some() && imported.is_none() {
+        let unpacked = if private_restore.is_none() && footer.is_some() && imported.is_none() {
             smolvm::portable_checkpoint::unpack_verified_history_file(sidecar_path)?
         } else {
             None
@@ -6767,8 +8186,11 @@ impl CreateCmd {
             .unwrap_or(sidecar_path);
         let stored = sidecar_path.is_dir();
         let footer = if stored { None } else { footer };
-        let generation =
-            smolvm::portable_checkpoint::resolve_generation(sidecar_path, self.at.as_deref())?;
+        let generation = if let Some((_, _, _, preflight_generation)) = &private_restore {
+            preflight_generation.clone()
+        } else {
+            smolvm::portable_checkpoint::resolve_generation(sidecar_path, self.at.as_deref())?
+        };
         let manifest = if stored {
             smolvm::checkpoint_store::read_manifest_at(sidecar_path, generation.as_deref())
                 .map_err(|e| smolvm::Error::agent("read stored checkpoint", e.to_string()))?
@@ -6777,6 +8199,20 @@ impl CreateCmd {
                 .map_err(|e| smolvm::Error::agent("read .smolmachine", e.to_string()))?
         };
         let checkpoint = manifest.checkpoint.clone();
+
+        // A checkpoint with the private raw shape restores only through the
+        // private profile: the legacy installer would drop its sealed disk
+        // geometry, activation budget, and raw-disk guarantees.
+        if let Some(ref checkpoint) = checkpoint {
+            if self.disk_profile != Some(smolvm::data::disk::DiskProfile::PrivateRawV1)
+                && smolvm::portable_checkpoint::has_private_raw_shape(checkpoint)
+            {
+                return Err(smolvm::Error::config(
+                    "create from .smolcheckpoint",
+                    "this checkpoint has the private-raw-v1 shape; restore it with --disk-profile private-raw-v1 and an activation budget",
+                ));
+            }
+        }
 
         // Reject a cross-architecture artifact up front: a packed VM/image carries
         // native binaries and cannot boot under a different-arch guest kernel. Only
@@ -6848,6 +8284,7 @@ impl CreateCmd {
         };
 
         let mut record = resolved.to_record(&name)?;
+        record.disk_profile = self.disk_profile;
         vm_common::warn_record_hosts_blocked_by_private_floor(&record);
         // The pack whose layers this machine mounts. An ordinary checkpoint's
         // transport pack is never an OCI-layer source and must not add a
@@ -6858,28 +8295,115 @@ impl CreateCmd {
                 .as_ref()
                 .is_some_and(|checkpoint| checkpoint.packed_layers.is_some()))
         .then_some(canonical_path);
-        let reservation = vm_common::CreateVmReservation::reserve(&name_for_layers)?;
+        let scratch_identity = match (
+            self.scratch_id.as_deref(),
+            self.scratch_incarnation.as_deref(),
+            self.scratch_plan_digest.as_deref(),
+            self.scratch_activation_budget_bytes,
+            self.scratch_capture_budget_bytes,
+        ) {
+            (None, None, None, None, None) => None,
+            (Some(scratch_id), Some(incarnation), Some(plan_digest), Some(activation), Some(capture)) => {
+                if checkpoint.is_none()
+                    || record.disk_profile != Some(smolvm::data::disk::DiskProfile::PrivateRawV1)
+                    || self.activation_budget_bytes != Some(activation)
+                {
+                    return Err(smolvm::Error::config("create native scratch restore", "claimed restore requires a private-raw-v1 checkpoint and matching activation budget"));
+                }
+                Some((
+                    smolvm::config::NativeScratchIdentity {
+                        scratch_id: scratch_id.to_owned(),
+                        incarnation: incarnation.to_owned(),
+                        plan_digest: plan_digest.to_owned(),
+                    },
+                    activation.get(),
+                    capture.get(),
+                    self.scratch_source_digest.clone(),
+                ))
+            }
+            _ => return Err(smolvm::Error::config("create native scratch restore", "scratch identity and effect budgets must be supplied together")),
+        };
+        let mut scratch_allocation = None;
+        let reservation = if let Some((identity, activation_budget, capture_budget, source_digest)) = &scratch_identity {
+            let (storage_bytes, overlay_bytes) = smolvm::data::disk::DiskProfile::private_raw_geometry(
+                record.storage_gb,
+                record.overlay_gb,
+            )
+            .map_err(|reason| smolvm::Error::config("validate private raw geometry", reason))?;
+            let ram_bytes = u64::from(record.mem)
+                .checked_mul(1024 * 1024)
+                .ok_or_else(|| smolvm::Error::config("create native scratch restore", "RAM geometry overflow"))?;
+            let input = smolvm::native_scratch::ScratchPlanInput {
+                machine_name: &name_for_layers,
+                scratch_id: &identity.scratch_id,
+                storage_bytes,
+                overlay_bytes,
+                ram_bytes,
+                activation_effect_budget_bytes: *activation_budget,
+                capture_effect_budget_bytes: *capture_budget,
+                retained_input_checkpoint_bytes: logical_tree_bytes(sidecar_path)?,
+                source_digest: source_digest.as_deref(),
+            };
+            let lock = smolvm::native_scratch::acquire_create_lock(&name_for_layers)?;
+            let token = smolvm::db::SmolvmDb::create_reservation_token();
+            let reservation = vm_common::CreateVmReservation::reserve_with_token(&name_for_layers, token.clone())?;
+            scratch_allocation = Some(smolvm::native_scratch::create_allocation(
+                input,
+                identity.clone(),
+                token,
+                lock,
+            )?);
+            record.native_scratch = Some(identity.clone());
+            reservation
+        } else {
+            vm_common::CreateVmReservation::reserve(&name_for_layers)?
+        };
+        let mut created_private_raw_dir = None;
+        // A failed create removes only directories it claimed: a pre-existing
+        // data dir belongs to an earlier incarnation and is left for explicit
+        // cleanup instead of being swept away with this attempt's staging.
+        let data_dir_pre_existing =
+            std::fs::symlink_metadata(smolvm::agent::vm_data_dir(&name_for_layers)).is_ok();
 
         // Create the machine data dir while the DB reservation is held, then
         // extract before publishing the VM row. Other processes either see the
         // reservation conflict or the finished VM, never a half-created record.
         let create_result = (|| -> smolvm::Result<()> {
-            let manager = AgentManager::for_vm_creation(
-                &reservation.lease,
-                record.storage_gb,
-                record.overlay_gb,
-            )?;
+            let manager = if record.disk_profile == Some(smolvm::data::disk::DiskProfile::PrivateRawV1) {
+                if let Some((identity, ..)) = &scratch_identity {
+                    AgentManager::for_claimed_private_raw_vm(
+                        &reservation.lease,
+                        record.storage_gb,
+                        record.overlay_gb,
+                        identity,
+                    )?
+                } else {
+                    AgentManager::for_new_private_raw_vm(
+                        &reservation.lease,
+                        record.storage_gb,
+                        record.overlay_gb,
+                    )?
+                }
+            } else {
+                AgentManager::for_vm_creation(
+                    &reservation.lease,
+                    record.storage_gb,
+                    record.overlay_gb,
+                )?
+            };
             // A pack of a machine that mounted volumes names a copy of each,
             // and a checkpoint a snapshot of each: this machine gets a clone
             // of every one.
             #[cfg(unix)]
-            smolvm::mighty_volume::clone_for_restore(
+            if private_restore.is_none() {
+                smolvm::mighty_volume::clone_for_restore(
                 &smolvm::agent::vm_data_dir(&name_for_layers),
                 &name_for_layers,
                 checkpoint
                     .as_ref()
                     .map_or(&manifest.volumes, |checkpoint| &checkpoint.volumes),
-            )?;
+                )?;
+            }
 
             if checkpoint.is_none() {
                 if let Some(size) =
@@ -6888,25 +8412,69 @@ impl CreateCmd {
                     record.packed_image_on_storage = true;
                     record.storage_gb = Some(size);
                     reservation.commit(&record)?;
+                    if let Some(owned_dir) = created_private_raw_dir.take() {
+                        owned_dir.retain();
+                    }
                     return Ok(());
                 }
             }
 
-            let cache_dir = smolvm::agent::machine_layers_cache_dir(&name_for_layers);
-            smolvm_pack::extract::force_detach_layers_volume(&cache_dir);
-            match std::fs::remove_dir_all(&cache_dir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(smolvm::Error::agent(
-                        "clear packed layers cache",
-                        e.to_string(),
-                    ));
-                }
-            }
-
             println!("Extracting .smolmachine assets...");
-            let result = if stored {
+            let result = if let Some((private_checkpoint, assets, budget, _)) = &private_restore {
+                let restore_dir = smolvm::agent::vm_data_dir(&name_for_layers)
+                    .join(".private-raw-materialization");
+                let materialized = if stored {
+                    let manifest = smolvm::checkpoint_store::materialize_private_raw_at(
+                        sidecar_path,
+                        generation.as_deref(),
+                        &restore_dir,
+                        private_checkpoint,
+                        assets,
+                        budget,
+                    )
+                    .map_err(|error| {
+                        smolvm::Error::agent("materialize private checkpoint", error.to_string())
+                    })?;
+                    if manifest.checkpoint.as_ref() != Some(private_checkpoint) {
+                        return Err(smolvm::Error::agent(
+                            "materialize private checkpoint",
+                            "checkpoint manifest changed after preflight",
+                        ));
+                    }
+                    Ok((restore_dir.clone(), None))
+                } else {
+                    smolvm_pack::extract::extract_private_raw_checkpoint_sidecar(
+                        sidecar_path,
+                        &restore_dir,
+                        footer.as_ref().ok_or_else(|| {
+                            smolvm::Error::agent(
+                                "extract private checkpoint",
+                                "file checkpoint has no verified footer",
+                            )
+                        })?,
+                        assets,
+                        budget,
+                    )
+                    .map(|()| (restore_dir.clone(), None::<String>))
+                    .map_err(|error| {
+                        smolvm::Error::agent("extract private checkpoint", error.to_string())
+                    })
+                };
+                materialized
+            } else {
+                let cache_dir = smolvm::agent::machine_layers_cache_dir(&name_for_layers);
+                smolvm_pack::extract::force_detach_layers_volume(&cache_dir);
+                match std::fs::remove_dir_all(&cache_dir) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(smolvm::Error::agent(
+                            "clear packed layers cache",
+                            error.to_string(),
+                        ));
+                    }
+                }
+                if stored {
                 smolvm::portable_checkpoint::materialize_for_restore_at(
                     sidecar_path,
                     &cache_dir,
@@ -6914,7 +8482,7 @@ impl CreateCmd {
                     self.restore_cache.cache(),
                 )?;
                 Ok((cache_dir.clone(), None))
-            } else if smolvm_pack::extract::shared_extract_enabled() {
+                } else if smolvm_pack::extract::shared_extract_enabled() {
                 #[cfg(target_os = "linux")]
                 {
                     let lease = smolvm::artifact_cache::materialize_shared_pack_lease(
@@ -6945,11 +8513,16 @@ impl CreateCmd {
                 )
                 .map(|()| (cache_dir.clone(), None::<String>))
                 .map_err(|e| smolvm::Error::agent("extract sidecar", e.to_string()))
+                }
             };
             // Detach unconditionally: extraction mounts the case-sensitive volume on
             // macOS even when it later fails, so the detach must run on both success
             // and failure paths to honor the "mounted iff running" invariant.
-            smolvm_pack::extract::force_detach_layers_volume(&cache_dir);
+            if private_restore.is_none() {
+                smolvm_pack::extract::force_detach_layers_volume(
+                    &smolvm::agent::machine_layers_cache_dir(&name_for_layers),
+                );
+            }
             let (pack_content_dir, artifact_sha256) = result?;
 
             // VM-mode pack: seed this machine's overlay+storage disks from the
@@ -6984,34 +8557,55 @@ impl CreateCmd {
 
             if let Some(ref checkpoint) = checkpoint {
                 let vm_data_dir = smolvm::agent::vm_data_dir(&name_for_layers);
-                smolvm::portable_checkpoint::install(
-                    &pack_content_dir,
-                    &vm_data_dir,
-                    checkpoint,
-                    cache_base.as_deref(),
-                )?;
-                smolvm::portable_checkpoint::discard_transport_pack(&vm_data_dir)?;
-                if let Some((sidecar, reference)) =
-                    smolvm::portable_checkpoint::attach_cached_checkpoint_pack(
-                        &name_for_layers,
-                        checkpoint,
-                    )?
-                {
-                    record.source_smolmachine = Some(sidecar);
-                    record.source_registry_ref = reference;
-                }
-                if let Some(image) =
-                    smolvm::portable_checkpoint::restore_checkpoint_host_image_blocking(
-                        checkpoint,
+                if let Some((private_checkpoint, _, budget, _)) = &private_restore {
+                    smolvm::portable_checkpoint::install_private_raw(
+                        &pack_content_dir,
                         &vm_data_dir,
-                    )?
-                {
-                    image.apply(&mut record);
+                        private_checkpoint,
+                        budget,
+                    )?;
+                    std::fs::remove_dir_all(&pack_content_dir).map_err(|error| {
+                        smolvm::Error::agent(
+                            "remove private checkpoint materialization",
+                            error.to_string(),
+                        )
+                    })?;
+                } else {
+                    smolvm::portable_checkpoint::install(
+                        &pack_content_dir,
+                        &vm_data_dir,
+                        checkpoint,
+                        cache_base.as_deref(),
+                    )?;
+                    smolvm::portable_checkpoint::discard_transport_pack(&vm_data_dir)?;
+                    if let Some((sidecar, reference)) =
+                        smolvm::portable_checkpoint::attach_cached_checkpoint_pack(
+                            &name_for_layers,
+                            checkpoint,
+                        )?
+                    {
+                        record.source_smolmachine = Some(sidecar);
+                        record.source_registry_ref = reference;
+                    }
+                    if let Some(image) =
+                        smolvm::portable_checkpoint::restore_checkpoint_host_image_blocking(
+                            checkpoint,
+                            &vm_data_dir,
+                        )?
+                    {
+                        image.apply(&mut record);
+                    }
                 }
                 smolvm::portable_checkpoint::mark_image_on_storage(checkpoint, &mut record);
             }
 
             reservation.commit(&record)?;
+            if let Some(allocation) = scratch_allocation.take() {
+                allocation.retain();
+            }
+            if let Some(owned_dir) = created_private_raw_dir.take() {
+                owned_dir.retain();
+            }
             Ok(())
         })();
 
@@ -7030,6 +8624,23 @@ impl CreateCmd {
 /// Starts the VM process. If no name is given, starts the default VM.
 #[derive(Args, Debug)]
 pub struct StartCmd {
+    /// Require acknowledgements on private inherited fd 3 within this window.
+    #[arg(long, requires_all = ["execution_limit_ms", "no_workload"])]
+    pub execution_lease_ms: Option<std::num::NonZeroU64>,
+
+    /// Maximum execution lifetime, including host sleep, for this fresh launch.
+    #[arg(long, requires = "execution_lease_ms")]
+    pub execution_limit_ms: Option<std::num::NonZeroU64>,
+
+    #[arg(long, requires_all = ["scratch_plan_digest", "supervise"])]
+    pub scratch_id: Option<String>,
+
+    #[arg(long, requires = "scratch_id")]
+    pub scratch_plan_digest: Option<String>,
+
+    #[arg(long, requires = "scratch_id")]
+    pub supervise: bool,
+
     /// Machine to start (default: "default")
     #[arg(short = 'n', long, value_name = "NAME", env = smolvm::data::consts::ENV_SMOLVM_MACHINE_NAME)]
     pub name: Option<String>,
@@ -7107,12 +8718,30 @@ pub struct StartCmd {
 
 impl StartCmd {
     pub fn run(self) -> smolvm::Result<()> {
+        let scratch_start = match (self.scratch_id, self.scratch_plan_digest, self.supervise) {
+            (Some(scratch_id), Some(plan_digest), true) => Some(vm_common::NativeScratchStart {
+                scratch_id,
+                plan_digest,
+                ready_result: duplicate_native_scratch_result_fd()?,
+            }),
+            (None, None, false) => None,
+            _ => return Err(smolvm::Error::config("start native scratch machine", "scratch id, plan digest, and --supervise are required together")),
+        };
         let external_interceptor = parse_external_interceptor(
             self.egress_interceptor,
             self.egress_interceptor_token.as_ref(),
         )?;
         let explicit_name = self.name.is_some();
         let name = self.name.unwrap_or_else(|| "default".to_string());
+        if scratch_start.is_some() && !explicit_name {
+            return Err(smolvm::Error::config("start native scratch machine", "claimed start requires --name"));
+        }
+        if scratch_start.is_some() && self.take_volumes {
+            return Err(smolvm::Error::config(
+                "start native scratch machine",
+                "claimed start does not accept --take-volumes",
+            ));
+        }
         #[cfg(unix)]
         if self.take_volumes {
             smolvm::mighty_volume::take_volumes_at_next_start(&smolvm::agent::vm_data_dir(&name))?;
@@ -7142,22 +8771,37 @@ impl StartCmd {
         } else {
             vm_common::ForkLaunch::default()
         };
-        match vm_common::start_vm_named(
-            &name,
-            proxy.as_deref(),
-            no_proxy.as_deref(),
-            /* from_snapshot */ false,
-            fork,
-            vm_common::StartOptions {
-                no_workload: self.no_workload,
-                external_interceptor,
-                seed_digest_ttl: self.seed_digest_ttl,
-                mediated_egress: self.mediated_egress,
-                registry_auth,
-            },
-        ) {
+        let start = vm_common::StartOptions {
+            execution_lease: self.execution_lease_ms.map(|window| smolvm::execution_lease::LeaseSpec { window_ms: window.get(), limit_ms: self.execution_limit_ms.unwrap().get() }),
+            no_workload: self.no_workload,
+            external_interceptor,
+            seed_digest_ttl: self.seed_digest_ttl,
+            mediated_egress: self.mediated_egress,
+            registry_auth,
+        };
+        let result = if let Some(scratch_start) = scratch_start {
+            vm_common::start_vm_named_supervised(
+                &name,
+                proxy.as_deref(),
+                no_proxy.as_deref(),
+                false,
+                fork,
+                start,
+                scratch_start,
+            )
+        } else {
+            vm_common::start_vm_named(
+                &name,
+                proxy.as_deref(),
+                no_proxy.as_deref(),
+                /* from_snapshot */ false,
+                fork,
+                start,
+            )
+        };
+        match result {
             Ok(()) => Ok(()),
-            Err(smolvm::Error::VmNotFound { .. }) if !explicit_name => {
+            Err(smolvm::Error::VmNotFound { .. }) if !explicit_name && self.execution_lease_ms.is_none() => {
                 // Only fall back to creating a default VM when no --name was given.
                 // With an explicit --name, VmNotFound is a real error.
                 vm_common::start_vm_default(proxy.as_deref(), no_proxy.as_deref())
@@ -7165,6 +8809,20 @@ impl StartCmd {
             Err(e) => Err(e),
         }
     }
+}
+
+fn duplicate_native_scratch_result_fd() -> smolvm::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::FromRawFd;
+        let descriptor = unsafe { libc::fcntl(4, libc::F_DUPFD_CLOEXEC, 10) };
+        if descriptor < 0 {
+            return Err(smolvm::Error::agent("open native scratch start receipt", std::io::Error::last_os_error().to_string()));
+        }
+        return Ok(unsafe { std::fs::File::from_raw_fd(descriptor) });
+    }
+    #[cfg(not(unix))]
+    Err(smolvm::Error::config("start native scratch machine", "managed scratch requires a Unix host"))
 }
 
 fn parse_external_interceptor(
@@ -7362,6 +9020,7 @@ pub struct ForkCmd {
 
 impl ForkCmd {
     pub fn run(self) -> smolvm::Result<()> {
+        let _scratch_access = smolvm::native_scratch::acquire_unclaimed_access(&self.golden)?;
         let external_interceptor = parse_external_interceptor(
             self.egress_interceptor,
             self.egress_interceptor_token.as_ref(),
@@ -7680,11 +9339,24 @@ pub struct StopCmd {
 pub struct PauseCmd {
     #[arg(short = 'n', long, env = smolvm::data::consts::ENV_SMOLVM_MACHINE_NAME)]
     pub name: String,
+
+    /// Maximum cumulative logical bytes this pause may create.
+    #[arg(
+        long = "capture-budget-bytes",
+        value_name = "BYTES",
+        value_parser = clap::value_parser!(std::num::NonZeroU64),
+        required = true
+    )]
+    pub capture_budget_bytes: std::num::NonZeroU64,
 }
 
 impl PauseCmd {
     pub fn run(self) -> smolvm::Result<()> {
-        smolvm::embedded::EmbeddedRuntime::new()?.pause_machine(&self.name)?;
+        let _scratch_access = smolvm::native_scratch::acquire_unclaimed_access(&self.name)?;
+        smolvm::embedded::EmbeddedRuntime::new()?.pause_machine(
+            &self.name,
+            Some(self.capture_budget_bytes),
+        )?;
         // The kept resume inputs publish on a thread of this process; without
         // waiting, the process exits first and every resume extracts.
         smolvm::portable_checkpoint::wait_for_kept_resume_publication();
@@ -7718,6 +9390,7 @@ pub struct ResumeCmd {
 
 impl ResumeCmd {
     pub fn run(self) -> smolvm::Result<()> {
+        let _scratch_access = smolvm::native_scratch::acquire_unclaimed_access(&self.name)?;
         let external_interceptor = parse_external_interceptor(
             self.egress_interceptor,
             self.egress_interceptor_token.as_ref(),
@@ -8809,9 +10482,16 @@ impl UpdateCmd {
         use smolvm::config::RecordState;
         use smolvm::data::storage::HostMount;
 
+        let _scratch_access = smolvm::native_scratch::acquire_unclaimed_access(&self.name)?;
         let record = db
             .get_vm(&self.name)?
             .ok_or_else(|| smolvm::Error::vm_not_found(&self.name))?;
+        if record.native_scratch.is_some() {
+            return Err(smolvm::Error::config(
+                "update",
+                "claimed native scratch machines require strict scratch release",
+            ));
+        }
 
         let set_labels = smolvm::util::parse_labels(&self.labels)?;
         let state = record.actual_state();
@@ -9324,7 +11004,11 @@ impl ImagesCmd {
             .get_vm(&self.name)?
             .ok_or_else(|| smolvm::Error::vm_not_found(&self.name))?;
 
-        let mut manager = AgentManager::for_vm(&self.name)?;
+        AgentManager::validate_record_launch(
+            &record,
+            crate::agent::RecordLaunchAdmission::Unrestricted,
+        )?;
+        let mut manager = AgentManager::for_existing_vm_record(&record)?;
 
         let started_for_query = if manager.try_connect_existing().is_some() {
             manager.detach();
@@ -9431,7 +11115,11 @@ impl PruneCmd {
             .get_vm(&self.name)?
             .ok_or_else(|| smolvm::Error::vm_not_found(&self.name))?;
 
-        let mut manager = AgentManager::for_vm(&self.name)?;
+        AgentManager::validate_record_launch(
+            &record,
+            crate::agent::RecordLaunchAdmission::Unrestricted,
+        )?;
+        let mut manager = AgentManager::for_existing_vm_record(&record)?;
 
         // Regular prune (unreferenced layers only) is safe on a running VM —
         // referenced layers can't be collected. --all deletes manifests for
@@ -9568,6 +11256,13 @@ impl PruneCmd {
 ///   smolvm machine cp myvm:/workspace/output.json ./output.json # download
 #[derive(Args, Debug)]
 pub struct CpCmd {
+    /// Require the acknowledged fresh session of the one remote machine.
+    #[arg(long, value_name = "SESSION")]
+    pub execution_session: Option<String>,
+    #[arg(long, requires = "execution_session")]
+    pub scratch_id: Option<String>,
+    #[arg(long, requires = "scratch_id")]
+    pub scratch_plan_digest: Option<String>,
     /// Source path (local file or directory, or machine:path)
     #[arg(value_name = "SRC")]
     pub src: String,
@@ -9636,11 +11331,47 @@ fn resolve_copy_endpoints(src: &str, dst: &str) -> smolvm::Result<(String, Strin
     }
 }
 
+fn guarded_copy_paths(src: &str, dst: &str) -> smolvm::Result<(String, String, String, bool)> {
+    fn remote(value: &str) -> Option<(&str, &str)> {
+        machine_copy_path(value).filter(|(name, path)| !path.is_empty() && smolvm::data::validate_vm_name(name, "machine name").is_ok())
+    }
+    match (remote(src), remote(dst)) {
+        (Some((name, path)), None) => Ok((name.into(), path.into(), dst.into(), false)),
+        (None, Some((name, path))) => Ok((name.into(), path.into(), src.into(), true)),
+        _ => Err(smolvm::Error::config("guarded cp", "require one local path and one exact machine:path")),
+    }
+}
+
+fn open_copy_source(path: &str, guarded: bool) -> smolvm::Result<(std::fs::File, u64, Option<u32>)> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    if guarded {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if guarded && !metadata.is_file() { return Err(smolvm::Error::config("guarded cp", "source must be a regular file")); }
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        guarded.then(|| metadata.permissions().mode() & 0o7777)
+    };
+    #[cfg(not(unix))]
+    let mode = None;
+    Ok((file, metadata.len(), mode))
+}
+
 impl CpCmd {
     pub fn run(self) -> smolvm::Result<()> {
         // Parse src/dst to determine direction
-        let (machine_name, guest_path, local_path, is_upload) =
-            resolve_copy_endpoints(&self.src, &self.dst)?;
+        let guarded = self.execution_session.is_some();
+        let (machine_name, guest_path, local_path, is_upload) = if guarded {
+            guarded_copy_paths(&self.src, &self.dst)?
+        } else {
+            resolve_copy_endpoints(&self.src, &self.dst)?
+        };
 
         if !is_upload && (self.mode.is_some() || self.uid.is_some() || self.gid.is_some()) {
             return Err(smolvm::Error::config(
@@ -9649,25 +11380,60 @@ impl CpCmd {
             ));
         }
 
-        let (manager, mut client) = vm_common::connect_after_startup(&Some(machine_name.clone()))?;
+        let mut _legacy_scratch_access = None;
+        let (manager, mut client, _scratch_producer) = match (
+            &self.execution_session,
+            &self.scratch_id,
+            &self.scratch_plan_digest,
+        ) {
+            (Some(session), Some(scratch_id), Some(plan_digest)) => {
+                let (manager, client, producer) = vm_common::connect_required_claimed(
+                    &Some(machine_name.clone()),
+                    session,
+                    scratch_id,
+                    plan_digest,
+                )?;
+                (manager, client, Some(producer))
+            }
+            (Some(session), None, None) => {
+                _legacy_scratch_access = Some(smolvm::native_scratch::acquire_unclaimed_access(&machine_name)?);
+                let (manager, client) = vm_common::connect_required(&Some(machine_name.clone()), session)?;
+                (manager, client, None)
+            }
+            (None, None, None) => {
+                _legacy_scratch_access = Some(smolvm::native_scratch::acquire_unclaimed_access(&machine_name)?);
+                let (manager, client) = vm_common::connect_after_startup(&Some(machine_name.clone()))?;
+                (manager, client, None)
+            }
+            _ => return Err(smolvm::Error::config("cp", "scratch id and plan digest require the matching execution session")),
+        };
         // Detach so the VM keeps running after cp exits.
         manager.detach();
 
         // Copy into the filesystem the machine's commands run in: an image
         // machine's container overlay, or a bare machine's own root.
-        let record = smolvm::db::SmolvmDb::open()
-            .ok()
-            .and_then(|db| db.get_vm(&machine_name).ok().flatten());
-        let target = record
-            .as_ref()
-            .map_or(smolvm::agent::WorkloadTarget::Vm, |record| {
-                smolvm::workload::machine_target(record)
-            });
+        let (record, target) = if guarded {
+            let record = smolvm::db::SmolvmDb::open()?.get_vm(&machine_name)?
+                .ok_or_else(|| smolvm::Error::vm_not_found(&machine_name))?;
+            let target = smolvm::workload::machine_target(&record);
+            (Some(record), target)
+        } else {
+            let record = smolvm::db::SmolvmDb::open()
+                .ok()
+                .and_then(|db| db.get_vm(&machine_name).ok().flatten());
+            let target = record
+                .as_ref()
+                .map_or(smolvm::agent::WorkloadTarget::Vm, |record| {
+                    smolvm::workload::machine_target(record)
+                });
+            (record, target)
+        };
         client.use_target(target)?;
 
         if is_upload {
+            let (file, size, source_mode) = open_copy_source(&local_path, guarded)?;
             let meta = smolvm::agent::FileWriteMeta {
-                mode: self.mode.as_deref().map(parse_octal_mode).transpose()?,
+                mode: self.mode.as_deref().map(parse_octal_mode).transpose()?.or(source_mode),
                 uid: self.uid,
                 gid: self.gid,
             };
@@ -9681,13 +11447,6 @@ impl CpCmd {
                     meta,
                 );
             }
-            // Stream from file — only one chunk (~1 MiB) in memory at a time.
-            let file = std::fs::File::open(&local_path).map_err(|e| {
-                smolvm::Error::agent("read local file", format!("{}: {}", local_path, e))
-            })?;
-            let size = file.metadata().map(|m| m.len()).map_err(|e| {
-                smolvm::Error::agent("stat local file", format!("{}: {}", local_path, e))
-            })?;
             let mut bar = crate::cli::ProgressBar::new(
                 format!("Uploading {} -> {}", local_path, guest_path),
                 Some(size),
@@ -10404,5 +12163,32 @@ impl MountLsCmd {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod guarded_copy_tests {
+    use super::*;
+
+    #[test]
+    fn guarded_copy_has_exactly_one_remote_and_retains_colons_in_absolute_local_paths() {
+        assert!(guarded_copy_paths("a:/one", "b:/two").is_err());
+        assert!(guarded_copy_paths("/one", "/two").is_err());
+        assert_eq!(guarded_copy_paths("/source/a:b", "runner:/workspace/a:b").unwrap(), ("runner".into(), "/workspace/a:b".into(), "/source/a:b".into(), true));
+        assert_eq!(guarded_copy_paths("runner:/result", "/out").unwrap().3, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guarded_copy_preserves_regular_source_mode_and_refuses_symlinks_and_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("tool"); std::fs::write(&source, b"sealed source").unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o751)).unwrap();
+        let (_, size, mode) = open_copy_source(source.to_str().unwrap(), true).unwrap();
+        assert_eq!((size, mode), (13, Some(0o751)));
+        let link = root.path().join("link"); std::os::unix::fs::symlink(&source, &link).unwrap();
+        assert!(open_copy_source(link.to_str().unwrap(), true).is_err());
+        assert!(open_copy_source(root.path().to_str().unwrap(), true).is_err());
     }
 }

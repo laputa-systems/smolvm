@@ -14,6 +14,32 @@ pub mod host_network;
 pub mod machine;
 pub mod machine_credentials;
 pub mod machine_files;
+mod exec_result;
+mod guest_usage;
+mod read_file;
+#[cfg(unix)]
+mod terminal_protocol;
+#[cfg(not(unix))]
+mod terminal_protocol {
+    use smolvm::agent::{InteractiveInputReceiver, InteractiveOutput, InteractiveSessionOutcome};
+
+    pub(crate) fn unsupported() -> smolvm::Error {
+        smolvm::Error::config(
+            "interactive protocol",
+            "is supported only on Unix hosts",
+        )
+    }
+
+    pub(crate) fn run_session<F>(_: F) -> Result<InteractiveSessionOutcome, smolvm::Error>
+    where
+        F: FnOnce(
+            InteractiveInputReceiver,
+            &mut dyn FnMut(InteractiveOutput) -> Result<(), smolvm::Error>,
+        ) -> Result<InteractiveSessionOutcome, smolvm::Error>,
+    {
+        Err(unsupported())
+    }
+}
 pub mod openapi;
 pub mod pack;
 pub mod pack_run;

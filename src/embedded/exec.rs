@@ -4,7 +4,7 @@ use std::net::Shutdown;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::platform::uds::UdsStream;
+use crate::execution_lease::AgentStream as UdsStream;
 
 /// How to run a command inside a machine.
 #[derive(Debug, Clone, Default)]
