@@ -4,14 +4,16 @@
 //! and receiving responses.
 
 use crate::error::{Error, Result};
-use crate::platform::uds::UdsStream;
+use crate::execution_lease::AgentStream as UdsStream;
 use crate::registry::{extract_registry, rewrite_image_registry, RegistryAuth, RegistryConfig};
 use crate::settings::SmolSettings;
 use smolvm_protocol::normalize_image_ref;
 pub use smolvm_protocol::WorkloadTarget;
 use smolvm_protocol::{
     encode_message, AgentRequest, AgentResponse, Envelope, FsNotifyEvent, ImageInfo, MemoryStatus,
-    OverlayInfo, StorageStatus, FILE_TRANSFER_MAX_TOTAL, FILE_WRITE_CHUNK_SIZE,
+    CpuStatus, ExecutionOutcome, ImageInitializeOptions, ImageInitializeReceipt, OverlayInfo, StorageStatus,
+    EXECUTION_RESULT_V2_CAPABILITY,
+    FILE_TRANSFER_MAX_TOTAL, FILE_WRITE_CHUNK_SIZE,
     FILE_WRITE_SINGLE_SHOT_MAX, MAX_FRAME_SIZE, PROTOCOL_VERSION, WORKLOAD_TARGET_CAPABILITY,
 };
 use std::io::{Read, Write};
@@ -90,6 +92,21 @@ pub enum InteractiveOutput {
 /// The input side of a channel-driven interactive session has closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputClosed;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InteractiveSessionOutcome {
+    Exited(i32),
+    Disconnected,
+}
+
+impl InteractiveSessionOutcome {
+    fn legacy_exit_code(self) -> i32 {
+        match self {
+            Self::Exited(exit_code) => exit_code,
+            Self::Disconnected => DISCONNECT_EXIT_CODE,
+        }
+    }
+}
 
 /// Sending half of a channel-driven interactive session's input.
 ///
@@ -637,7 +654,7 @@ impl FrameWriter {
     /// otherwise a generic description.
     fn writer_gone_error(&self) -> Error {
         match self.take_error() {
-            Some(e) => Error::agent("send message", e.to_string()),
+            Some(e) => agent_send_error(e),
             None => Error::agent("send message", "agent socket writer stopped".to_string()),
         }
     }
@@ -1178,6 +1195,14 @@ pub struct AgentClient {
     withhold_registry_logins: bool,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("send message failed: {0}")]
+struct AgentSendFailure(#[source] std::io::Error);
+
+fn agent_send_error(error: std::io::Error) -> Error {
+    Error::Io(std::io::Error::new(error.kind(), AgentSendFailure(error)))
+}
+
 fn stalled_read_error(bytes_read: usize, propagate_initial_wouldblock: bool) -> std::io::Error {
     if bytes_read == 0 && propagate_initial_wouldblock {
         std::io::Error::new(
@@ -1339,6 +1364,19 @@ fn expect_completed(resp: AgentResponse, op: &str) -> Result<(i32, Vec<u8>, Vec<
     }
 }
 
+fn expect_execution_completed(
+    resp: AgentResponse,
+    op: &str,
+) -> Result<(ExecutionOutcome, Vec<u8>, Vec<u8>)> {
+    match resp {
+        AgentResponse::ExecutionCompleted { outcome, stdout, stderr } => {
+            Ok((outcome, stdout, stderr))
+        }
+        AgentResponse::Error { message, code } => Err(agent_error(op, message, code.as_deref())),
+        _ => Err(Error::agent(op, "unexpected typed execution response")),
+    }
+}
+
 /// Whether a failed agent connect is worth retrying: the guest or its vsock
 /// muxer is briefly not ready, or turned the connection away.
 fn is_transient_connect_error(error_msg: &str) -> bool {
@@ -1370,9 +1408,9 @@ impl AgentClient {
     /// Test-only: production code must go through [`AgentClient::connect`]
     /// so socket timeouts are configured correctly. Used by the regression
     /// tests that drive the client against a `UdsStream::pair()`.
-    pub(crate) fn from_stream(stream: UdsStream) -> Self {
+    pub(crate) fn from_stream(stream: impl Into<UdsStream>) -> Self {
         Self {
-            stream,
+            stream: stream.into(),
             trace_id: None,
             file_target: None,
             capabilities: None,
@@ -1388,8 +1426,8 @@ impl AgentClient {
 impl AgentClient {
     /// A second handle to this client's connection, so another thread can
     /// shut it down (see `ExecCancel`) while this one is blocked reading.
-    pub fn clone_stream(&self) -> std::io::Result<UdsStream> {
-        self.stream.try_clone()
+    pub fn clone_stream(&self) -> std::io::Result<crate::platform::uds::UdsStream> {
+        self.stream.try_clone_unguarded()
     }
     /// Set socket read timeout, returning an error if it fails.
     ///
@@ -1540,14 +1578,14 @@ impl AgentClient {
         };
         let stream = super::manager::connect_socket_in(dir, name, timeout)
             .map_err(|e| Error::agent("connect to agent", e.to_string()))?;
-        Self::over_stream(stream, read_ms, write_ms)
+        Self::over_stream(stream.into(), read_ms, write_ms)
     }
 
     /// A client over `stream`, already connected to an agent socket (by a
     /// caller that checked what it reached), with the default timeouts.
-    pub(crate) fn over_connected(stream: UdsStream) -> Result<Self> {
+    pub(crate) fn over_connected(stream: crate::platform::uds::UdsStream) -> Result<Self> {
         Self::over_stream(
-            stream,
+            stream.into(),
             DEFAULT_READ_TIMEOUT_SECS * 1000,
             DEFAULT_WRITE_TIMEOUT_SECS * 1000,
         )
@@ -1581,6 +1619,15 @@ impl AgentClient {
     /// stops writing when nobody is reading any more.
     pub fn set_streaming_output_cap(&mut self, cap: Option<usize>) {
         self.streaming_output_cap = cap;
+    }
+
+    /// Connect to the agent over a socket the native execution guard
+    /// interposes on, authorizing every frame it relays.
+    pub fn connect_required(socket_path: &Path, session: [u8; 16]) -> Result<Self> {
+        let stream = UdsStream::required_connect(socket_path, session)?;
+        let mut client = Self::over_stream(stream, 1000, 1000)?;
+        client.ping()?;
+        Ok(client)
     }
 
     /// Set a trace ID for correlating this client session's requests with host API calls.
@@ -1620,7 +1667,7 @@ impl AgentClient {
         // Encode and send request
         let data = self.encode_traced(req)?;
         write_all_with_idle_timeout(&mut self.stream, &data, idle_timeout)
-            .map_err(|e| Error::agent("send message", e.to_string()))?;
+            .map_err(agent_send_error)?;
 
         // Read response
         self.receive()
@@ -2402,6 +2449,12 @@ impl AgentClient {
         expect_data(resp, "memory status")
     }
 
+    /// The guest's cumulative CPU time, from `/proc/stat`.
+    pub fn cpu_status(&mut self) -> Result<CpuStatus> {
+        let resp = self.request(&AgentRequest::CpuStatus)?;
+        expect_data(resp, "cpu status")
+    }
+
     /// Report the guest's pressure stall information from
     /// `/proc/pressure/{cpu,memory,io}`.
     ///
@@ -2645,6 +2698,38 @@ impl AgentClient {
         expect_completed(resp, "vm exec")
     }
 
+    /// Run a buffered VM command with a structural timeout outcome.
+    pub fn vm_exec_result_v2(
+        &mut self,
+        command: Vec<String>,
+        env: Vec<(String, String)>,
+        workdir: Option<String>,
+        timeout: Option<Duration>,
+        stdin_data: Option<String>,
+    ) -> Result<(ExecutionOutcome, Vec<u8>, Vec<u8>)> {
+        if !self.supports_capability(EXECUTION_RESULT_V2_CAPABILITY)? {
+            return Err(Error::agent(
+                "vm exec result v2",
+                "the guest does not advertise typed execution results",
+            ));
+        }
+        let _timeout_guard = self.set_exec_timeout(timeout)?;
+        let request = AgentRequest::VmExec {
+            command,
+            env,
+            workdir,
+            timeout_ms: timeout.map(|duration| duration.as_millis() as u64),
+            interactive: false,
+            tty: false,
+            background: false,
+            stdin_data,
+        };
+        let response = self.request(&AgentRequest::ExecutionResultV2 {
+            request: Box::new(request),
+        })?;
+        expect_execution_completed(response, "vm exec result v2")
+    }
+
     /// Execute a command in the background inside the VM.
     ///
     /// Spawns the process and returns immediately with the PID.
@@ -2828,7 +2913,7 @@ impl AgentClient {
         // `None` when the reader of our output went away before the command exited.
         let exit_code = loop {
             if let Some(e) = writer.take_error() {
-                return Err(Error::agent(op, format!("failed to send to agent: {}", e)));
+                return Err(agent_send_error(e));
             }
             pump_frames(&writer, &mut pending)?;
 
@@ -3000,6 +3085,44 @@ impl AgentClient {
         })?;
 
         expect_completed(resp, "run command")
+    }
+
+    /// Run a buffered image command with a structural timeout outcome.
+    pub fn run_non_interactive_result_v2(
+        &mut self,
+        config: RunConfig,
+    ) -> Result<(ExecutionOutcome, Vec<u8>, Vec<u8>)> {
+        if !self.supports_capability(EXECUTION_RESULT_V2_CAPABILITY)? {
+            return Err(Error::agent(
+                "run result v2",
+                "the guest does not advertise typed execution results",
+            ));
+        }
+        let _timeout_guard = self.set_exec_timeout(config.timeout)?;
+        let request = AgentRequest::Run {
+            image: config.image,
+            command: config.command,
+            env: config.env,
+            workdir: config.workdir,
+            user: config.user,
+            mounts: config.mounts,
+            timeout_ms: config.timeout.map(|duration| duration.as_millis() as u64),
+            interactive: false,
+            tty: false,
+            detached: false,
+            unprivileged: config.unprivileged,
+            persistent_overlay_id: config.persistent_overlay_id,
+            stdin_data: config.stdin,
+            background: false,
+            s3_volumes: config.s3_volumes,
+            stop_vm_on_exit: false,
+            stop_signal: None,
+            stop_timeout_secs: None,
+        };
+        let response = self.request(&AgentRequest::ExecutionResultV2 {
+            request: Box::new(request),
+        })?;
+        expect_execution_completed(response, "run result v2")
     }
 
     /// Run a command in an image's rootfs in the background.
@@ -3240,9 +3363,9 @@ impl AgentClient {
         on_output: F,
         op: &str,
         poll_timeout_ms: i32,
-    ) -> Result<i32>
+    ) -> Result<InteractiveSessionOutcome>
     where
-        F: FnMut(InteractiveOutput),
+        F: FnMut(InteractiveOutput) -> Result<()>,
     {
         self.interactive_session_io_started(request, input, || {}, on_output, op, poll_timeout_ms)
     }
@@ -3257,10 +3380,10 @@ impl AgentClient {
         mut on_output: F,
         op: &str,
         poll_timeout_ms: i32,
-    ) -> Result<i32>
+    ) -> Result<InteractiveSessionOutcome>
     where
         S: FnOnce(),
-        F: FnMut(InteractiveOutput),
+        F: FnMut(InteractiveOutput) -> Result<()>,
     {
         use crate::agent::terminal::poll_io;
 
@@ -3279,7 +3402,7 @@ impl AgentClient {
             MAX_FRAME_SIZE as usize,
         )?
         else {
-            return Ok(DISCONNECT_EXIT_CODE);
+            return Ok(InteractiveSessionOutcome::Disconnected);
         };
         match self.decode_response(&body)? {
             AgentResponse::Started => {}
@@ -3296,15 +3419,15 @@ impl AgentClient {
         let writer = FrameWriter::spawn(&self.stream)?;
         let mut pending: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
 
-        let exit_code = loop {
+        let exit_outcome = loop {
             // Dropping every sender means the remote peer disconnected, even
             // if stdin is queued. Waiting to dequeue Disconnected can hang
             // forever when the guest command is not reading its input.
             if input.rx.is_closed() {
-                return Ok(DISCONNECT_EXIT_CODE);
+                return Ok(InteractiveSessionOutcome::Disconnected);
             }
             if let Some(e) = writer.take_error() {
-                return Err(Error::agent(op, format!("failed to send to agent: {}", e)));
+                return Err(agent_send_error(e));
             }
             pump_frames(&writer, &mut pending)?;
 
@@ -3330,19 +3453,21 @@ impl AgentClient {
             // The sender may have closed while poll was asleep. Cancellation
             // must also take precedence over reading another output frame.
             if input.rx.is_closed() {
-                return Ok(DISCONNECT_EXIT_CODE);
+                return Ok(InteractiveSessionOutcome::Disconnected);
             }
 
             // Drain agent output first (prevents deadlock when its send buffer fills).
             if poll_result.socket_ready {
                 match self.receive() {
                     Ok(AgentResponse::Stdout { data }) => {
-                        on_output(InteractiveOutput::Stdout(data))
+                        on_output(InteractiveOutput::Stdout(data))?
                     }
                     Ok(AgentResponse::Stderr { data }) => {
-                        on_output(InteractiveOutput::Stderr(data))
+                        on_output(InteractiveOutput::Stderr(data))?
                     }
-                    Ok(AgentResponse::Exited { exit_code, .. }) => break exit_code,
+                    Ok(AgentResponse::Exited { exit_code, .. }) => {
+                        break InteractiveSessionOutcome::Exited(exit_code)
+                    }
                     Ok(AgentResponse::Error { message, .. }) => {
                         return Err(Error::agent(op, message))
                     }
@@ -3394,7 +3519,7 @@ impl AgentClient {
                         // would pin the connection (and, on the shared client, the
                         // per-machine lock) until a command that ignores stdin EOF
                         // — a `sleep`, a daemon — finally exits.
-                        return Ok(DISCONNECT_EXIT_CODE);
+                        return Ok(InteractiveSessionOutcome::Disconnected);
                     }
                 }
                 // Hand the event straight on, so a writer that is keeping up
@@ -3403,7 +3528,7 @@ impl AgentClient {
             }
         };
 
-        Ok(exit_code)
+        Ok(exit_outcome)
     }
 
     /// Interactive VM exec driven by channels (remote PTY). Counterpart to
@@ -3415,10 +3540,36 @@ impl AgentClient {
         workdir: Option<String>,
         tty: bool,
         input: InteractiveInputReceiver,
-        on_output: F,
+        mut on_output: F,
     ) -> Result<i32>
     where
         F: FnMut(InteractiveOutput),
+    {
+        self.vm_exec_interactive_io_outcome(
+            command,
+            env,
+            workdir,
+            tty,
+            input,
+            |output| {
+                on_output(output);
+                Ok(())
+            },
+        )
+        .map(InteractiveSessionOutcome::legacy_exit_code)
+    }
+
+    pub(crate) fn vm_exec_interactive_io_outcome<F>(
+        &mut self,
+        command: Vec<String>,
+        env: Vec<(String, String)>,
+        workdir: Option<String>,
+        tty: bool,
+        input: InteractiveInputReceiver,
+        on_output: F,
+    ) -> Result<InteractiveSessionOutcome>
+    where
+        F: FnMut(InteractiveOutput) -> Result<()>,
     {
         let env = with_term_default(env, tty);
         self.interactive_session_io(
@@ -3445,10 +3596,30 @@ impl AgentClient {
         &mut self,
         config: RunConfig,
         input: InteractiveInputReceiver,
-        on_output: F,
+        mut on_output: F,
     ) -> Result<i32>
     where
         F: FnMut(InteractiveOutput),
+    {
+        self.run_interactive_io_outcome(
+            config,
+            input,
+            |output| {
+                on_output(output);
+                Ok(())
+            },
+        )
+        .map(InteractiveSessionOutcome::legacy_exit_code)
+    }
+
+    pub(crate) fn run_interactive_io_outcome<F>(
+        &mut self,
+        config: RunConfig,
+        input: InteractiveInputReceiver,
+        on_output: F,
+    ) -> Result<InteractiveSessionOutcome>
+    where
+        F: FnMut(InteractiveOutput) -> Result<()>,
     {
         let tty = config.tty;
         let env = with_term_default(config.env, tty);
@@ -3496,7 +3667,7 @@ impl AgentClient {
         tty: bool,
         input: InteractiveInputReceiver,
         on_started: S,
-        on_output: F,
+        mut on_output: F,
     ) -> Result<i32>
     where
         S: FnOnce(),
@@ -3516,10 +3687,14 @@ impl AgentClient {
             },
             input,
             on_started,
-            on_output,
+            move |output| {
+                on_output(output);
+                Ok(())
+            },
             "vm exec session",
             POLL_TIMEOUT_MS,
         )
+        .map(InteractiveSessionOutcome::legacy_exit_code)
     }
 
     /// Execute a VM command with signal/resize controls on a separate client.
@@ -3571,7 +3746,7 @@ impl AgentClient {
         config: RunConfig,
         input: InteractiveInputReceiver,
         on_started: S,
-        on_output: F,
+        mut on_output: F,
     ) -> Result<i32>
     where
         S: FnOnce(),
@@ -3603,10 +3778,14 @@ impl AgentClient {
             },
             input,
             on_started,
-            on_output,
+            move |output| {
+                on_output(output);
+                Ok(())
+            },
             "run session",
             POLL_TIMEOUT_MS,
         )
+        .map(InteractiveSessionOutcome::legacy_exit_code)
     }
 
     // ========================================================================
@@ -3810,6 +3989,136 @@ impl AgentClient {
             }
         }
         Ok(())
+    }
+
+    /// Import a sealed OCI archive into a bare guest under one cumulative byte budget.
+    pub fn initialize_image_from_reader<R: Read, F: FnMut(u64)>(
+        &mut self,
+        reader: &mut R,
+        options: ImageInitializeOptions,
+        mut on_progress: F,
+    ) -> Result<ImageInitializeReceipt> {
+        options
+            .validate()
+            .map_err(|reason| Error::config("initialize OCI image", reason))?;
+        if options.archive_bytes > FILE_TRANSFER_MAX_TOTAL {
+            return Err(Error::config(
+                "initialize OCI image",
+                "OCI archive exceeds the guest transfer limit",
+            ));
+        }
+        if !self.supports_capability(smolvm_protocol::IMAGE_IMPORT_CAPABILITY)? {
+            return Err(Error::config(
+                "initialize OCI image",
+                "guest lacks native-image-import-v1",
+            ));
+        }
+        let _timeout_guard = self.set_extended_read_timeout(Duration::from_secs(600))?;
+        expect_ok(
+            self.request_with_write_idle_timeout(
+                &AgentRequest::ImageInitializeBegin {
+                    options: options.clone(),
+                },
+                Duration::from_secs(FILE_WRITE_IDLE_TIMEOUT_SECS),
+            )?,
+            "begin OCI image initialization",
+        )?;
+
+        let mut buffer = vec![0u8; FILE_WRITE_CHUNK_SIZE];
+        let mut bytes_sent = 0u64;
+        while bytes_sent < options.archive_bytes {
+            let chunk_len = (options.archive_bytes - bytes_sent).min(buffer.len() as u64) as usize;
+            let mut filled = 0;
+            while filled < chunk_len {
+                match reader.read(&mut buffer[filled..chunk_len]) {
+                    Ok(0) => {
+                        return Err(Error::agent(
+                            "initialize OCI image",
+                            format!(
+                                "archive source ended after {} of {} bytes",
+                                bytes_sent + filled as u64,
+                                options.archive_bytes
+                            ),
+                        ));
+                    }
+                    Ok(count) => filled += count,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        return Err(Error::agent("read OCI archive", error.to_string()))
+                    }
+                }
+            }
+            bytes_sent += filled as u64;
+            let done = bytes_sent == options.archive_bytes;
+            let mut response = self.request_with_write_idle_timeout(
+                &AgentRequest::FileWriteChunk {
+                    data: buffer[..filled].to_vec(),
+                    done,
+                },
+                Duration::from_secs(FILE_WRITE_IDLE_TIMEOUT_SECS),
+            )?;
+            while done && matches!(response, AgentResponse::Progress { .. }) {
+                response = self.receive()?;
+            }
+            if done {
+                let AgentResponse::ImageInitialized { receipt } = response else {
+                    return Err(Error::agent(
+                        "initialize OCI image",
+                        "guest returned no typed image initialization receipt",
+                    ));
+                };
+                if receipt.request_id != options.request_id
+                    || receipt.archive_sha256 != options.archive_sha256
+                    || receipt.archive_bytes != options.archive_bytes
+                    || receipt.manifest_digest != options.manifest_digest
+                    || receipt.config_digest != options.config_digest
+                    || receipt.platform != options.platform
+                    || receipt.activation_budget_bytes != options.activation_budget_bytes
+                    || receipt.image_reference != format!("local:{}", &options.archive_sha256[7..])
+                {
+                    return Err(Error::agent(
+                        "initialize OCI image",
+                        "guest image initialization receipt does not match the request",
+                    ));
+                }
+                on_progress(bytes_sent);
+                return Ok(receipt);
+            }
+            expect_ok(response, "upload OCI archive chunk")?;
+            on_progress(bytes_sent);
+        }
+        Err(Error::agent(
+            "initialize OCI image",
+            "archive transfer ended without a terminal receipt",
+        ))
+    }
+
+    /// Stream a bounded, no-symlink regular file from an explicit target; unsupported guests fail closed.
+    pub fn read_file_strict(&mut self, spec: smolvm_protocol::StrictFileReadSpec, target: WorkloadTarget, output: &mut impl std::io::Write) -> Result<smolvm_protocol::StrictFileReadOutcome> {
+        use sha2::{Digest, Sha256};
+        use smolvm_protocol::StrictFileReadOutcome;
+        spec.validate().map_err(|reason| Error::agent("strict file read", format!("invalid request: {reason:?}")))?;
+        let _timeout_guard = self.set_extended_read_timeout(Duration::from_secs(600))?;
+        self.send_raw(&AgentRequest::ReadFileStrict { spec: spec.clone(), target })?;
+        let mut total = 0_u64;
+        let mut digest = Sha256::new();
+        loop {
+            match self.receive_with_frame_limit(128 * 1024)? {
+                AgentResponse::DataChunk { data, done: false } if data.len() <= 64 * 1024 && data.len() as u64 <= spec.max_bytes - total => {
+                    output.write_all(&data)?; digest.update(&data); total += data.len() as u64;
+                }
+                AgentResponse::StrictFileRead { outcome } => {
+                    match &outcome {
+                        StrictFileReadOutcome::File { byte_length, sha256, mode } if *byte_length == total && *sha256 == format!("sha256:{:x}", digest.finalize()) && *mode <= 0o777 => {},
+                        StrictFileReadOutcome::Missing if total == 0 => {},
+                        StrictFileReadOutcome::Rejected { .. } => {},
+                        _ => return Err(Error::agent("strict file read", "invalid strict terminal result")),
+                    }
+                    return Ok(outcome);
+                }
+                _ => return Err(Error::agent("strict file read", "missing or unsupported strict response")),
+            }
+        }
     }
 
     /// Read a file from the VM.
@@ -4425,6 +4734,10 @@ impl AgentClient {
     /// [`MIN_FRAME_BODY_WINDOW`]; [`MID_FRAME_READ_LIMIT`] with no read
     /// timeout), however the peer paces its bytes.
     fn receive(&mut self) -> Result<AgentResponse> {
+        self.receive_with_frame_limit(MAX_FRAME_SIZE as usize)
+    }
+
+    fn receive_with_frame_limit(&mut self, frame_limit: usize) -> Result<AgentResponse> {
         // Check if a read timeout is set — if so, WouldBlock before any data
         // means a real timeout and should be propagated. If no timeout (interactive
         // sessions), WouldBlock is always a spurious macOS vsock EAGAIN.
@@ -4443,7 +4756,7 @@ impl AgentClient {
         let len = u32::from_be_bytes(header) as usize;
 
         // Validate frame size to prevent OOM from malicious/buggy responses
-        if len > MAX_FRAME_SIZE as usize {
+        if len > frame_limit {
             // Header consumed but body not read — stream is desynchronized.
             // Shut down the read half so all future reads fail immediately
             // rather than interpreting body bytes as a frame header.
@@ -4452,7 +4765,7 @@ impl AgentClient {
                 "validate frame",
                 format!(
                     "frame too large: {} bytes (max: {} bytes)",
-                    len, MAX_FRAME_SIZE
+                    len, frame_limit
                 ),
             ));
         }
@@ -6824,11 +7137,11 @@ mod interactive_input_tests {
     ) -> (
         InteractiveInputSender,
         mpsc::Receiver<InteractiveOutput>,
-        std::thread::JoinHandle<Result<i32>>,
+        std::thread::JoinHandle<Result<InteractiveSessionOutcome>>,
         FakeGuest,
     ) {
         let (client_stream, guest_stream) = UdsStream::pair().unwrap();
-        let guest = FakeGuest::spawn(guest_stream);
+        let guest = FakeGuest::spawn(guest_stream.into_raw());
         let (input_tx, input_rx) = interactive_input(capacity).unwrap();
         let (output_tx, output_rx) = mpsc::channel();
         let request = request(command);
@@ -6838,12 +7151,49 @@ mod interactive_input_tests {
                 input_rx,
                 move |output| {
                     let _ = output_tx.send(output);
+                    Ok(())
                 },
                 "test",
                 NEVER_MS,
             )
         });
         (input_tx, output_rx, handle, guest)
+    }
+
+    #[test]
+    fn interactive_clone_denial_retains_native_authority_error_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let control = std::os::unix::net::UnixListener::bind(directory.path().join("control.sock")).unwrap();
+        let agent = crate::platform::uds::UdsListener::bind(directory.path().join("agent.sock")).unwrap();
+        let authority = std::thread::spawn(move || {
+            for allowed in [true, true, false] {
+                let (mut stream, _) = control.accept().unwrap();
+                let mut request = [0; 45];
+                stream.read_exact(&mut request).unwrap();
+                if allowed { writeln!(stream, "OK LEASE {}", u64::MAX).unwrap(); }
+                else { stream.write_all(b"ERR EACCES lease\n").unwrap(); }
+            }
+        });
+        let stream = UdsStream::required_connect(&directory.path().join("agent.sock"), [1; 16]).unwrap();
+        let guest = FakeGuest::spawn(agent.accept().unwrap());
+        let (input, receiver) = interactive_input(8).unwrap();
+        let session = std::thread::spawn(move || {
+            AgentClient::from_stream(stream).interactive_session_io(
+                request(&["cat"]),
+                receiver,
+                |_| Ok(()),
+                "exec",
+                10,
+            )
+        });
+        runtime().block_on(input.send(InteractiveInput::Stdin(vec![1]))).unwrap();
+        let error = session.join().unwrap().unwrap_err();
+        let Error::Io(error) = error else { panic!("interactive authority denial lost its typed source"); };
+        let failure = error.get_ref().unwrap().downcast_ref::<AgentSendFailure>().unwrap();
+        assert!(matches!(failure.0.get_ref().unwrap().downcast_ref::<crate::execution_lease::LeaseError>(), Some(crate::execution_lease::LeaseError::Denied)));
+        drop(input);
+        authority.join().unwrap();
+        guest.finish();
     }
 
     fn runtime() -> tokio::runtime::Runtime {
@@ -6870,7 +7220,10 @@ mod interactive_input_tests {
             assert_eq!(echoed, vec![round; 100]);
         }
         runtime.block_on(input.send(InteractiveInput::Eof)).unwrap();
-        assert_eq!(session.join().unwrap().unwrap(), 0);
+        assert_eq!(
+            session.join().unwrap().unwrap(),
+            InteractiveSessionOutcome::Exited(0)
+        );
         guest.finish();
     }
 
@@ -6889,7 +7242,10 @@ mod interactive_input_tests {
         }
         assert_eq!(echoed, b"started");
         drop(input);
-        assert_eq!(session.join().unwrap().unwrap(), DISCONNECT_EXIT_CODE);
+        assert_eq!(
+            session.join().unwrap().unwrap(),
+            InteractiveSessionOutcome::Disconnected
+        );
         // The guest sees its connection close and kills the command.
         guest.finish();
     }
@@ -6904,12 +7260,12 @@ mod interactive_input_tests {
             .interactive_session_io(
                 request(&["must-not-run"]),
                 receiver,
-                |_| {},
+                |_| Ok(()),
                 "test",
                 NEVER_MS,
             )
             .unwrap();
-        assert_eq!(code, DISCONNECT_EXIT_CODE);
+        assert_eq!(code, InteractiveSessionOutcome::Disconnected);
         assert_eq!(peer.read(&mut [0; 4]).unwrap(), 0);
     }
 
@@ -6934,7 +7290,7 @@ mod interactive_input_tests {
             let value = AgentClient::from_stream(client_stream).interactive_session_io(
                 request(&["never-read-stdin"]),
                 receiver,
-                |_| {},
+                |_| Ok(()),
                 "test",
                 NEVER_MS,
             );
@@ -6961,8 +7317,39 @@ mod interactive_input_tests {
         session.join().unwrap();
         assert_eq!(
             ended.expect("disconnect must bypass queued stdin").unwrap(),
-            DISCONNECT_EXIT_CODE
+            InteractiveSessionOutcome::Disconnected
         );
+    }
+
+    #[test]
+    fn existing_interactive_io_keeps_its_disconnect_exit_code() {
+        let (client_stream, guest_stream) = UdsStream::pair().unwrap();
+        let guest = FakeGuest::spawn(guest_stream.into_raw());
+        let (input, receiver) = interactive_input(8).unwrap();
+        let session = std::thread::spawn(move || {
+            AgentClient::from_stream(client_stream).vm_exec_interactive_io(
+                vec!["cat".to_string()],
+                Vec::new(),
+                None,
+                false,
+                receiver,
+                |_| {},
+            )
+        });
+        drop(input);
+        assert_eq!(session.join().unwrap().unwrap(), DISCONNECT_EXIT_CODE);
+        guest.finish();
+    }
+
+    #[test]
+    fn guest_exit_130_remains_distinct_from_transport_disconnect() {
+        let (input, _output, session, guest) = session(&["/bin/sh", "-c", "exit 130"], 8);
+        assert_eq!(
+            session.join().unwrap().unwrap(),
+            InteractiveSessionOutcome::Exited(130)
+        );
+        drop(input);
+        guest.finish();
     }
 
     #[test]
@@ -6996,7 +7383,10 @@ mod interactive_input_tests {
             }
         }
         let (sent, input) = sender.join().unwrap();
-        assert_eq!(session.join().unwrap().unwrap(), 0);
+        assert_eq!(
+            session.join().unwrap().unwrap(),
+            InteractiveSessionOutcome::Exited(0)
+        );
         drop(input);
         guest.finish();
         assert_eq!(received.len(), sent);
@@ -7261,6 +7651,34 @@ password = "host-secret"
         assert_eq!(auth.username, "explicit");
         assert_eq!(auth.password, "secret");
     }
+    #[test]
+    fn strict_read_requires_verified_terminal_and_bounded_frames() {
+        use sha2::{Digest, Sha256};
+        use smolvm_protocol::{StrictFileReadOutcome as Outcome, StrictFileReadSpec};
+        let spec = StrictFileReadSpec { root: "/workspace".into(), path: "result".into(), max_bytes: 4 };
+        for case in ["valid", "missing", "legacy", "hash", "missing-after-data", "oversize", "budget"] {
+            let (stream, mut peer) = UdsStream::pair().unwrap();
+            let server = std::thread::spawn(move || {
+                let mut header = [0; 4]; peer.read_exact(&mut header).unwrap();
+                let mut bytes = vec![0; u32::from_be_bytes(header) as usize]; peer.read_exact(&mut bytes).unwrap();
+                assert!(matches!(serde_json::from_slice::<AgentRequest>(&bytes).unwrap(), AgentRequest::ReadFileStrict { target: WorkloadTarget::Vm, .. }));
+                if case == "oversize" { peer.write_all(&(128_u32 * 1024 + 1).to_be_bytes()).unwrap(); return; }
+                let mut send = |response| { let bytes = serde_json::to_vec(&response).unwrap(); peer.write_all(&(bytes.len() as u32).to_be_bytes()).unwrap(); peer.write_all(&bytes).unwrap(); };
+                if case == "legacy" { send(AgentResponse::error("unsupported request", "INVALID_REQUEST")); return; }
+                if case == "missing" { send(AgentResponse::StrictFileRead { outcome: Outcome::Missing }); return; }
+                send(AgentResponse::DataChunk { data: if case == "budget" { b"large".to_vec() } else { b"data".to_vec() }, done: false });
+                if case == "budget" { return; }
+                send(AgentResponse::StrictFileRead { outcome: if case == "missing-after-data" { Outcome::Missing } else { Outcome::File { byte_length: 4, sha256: if case == "hash" { "sha256:wrong".into() } else { format!("sha256:{:x}", Sha256::digest(b"data")) }, mode: 0o644 } } });
+            });
+            let mut output = Vec::new();
+            let result = AgentClient::from_stream(stream).read_file_strict(spec.clone(), WorkloadTarget::Vm, &mut output);
+            if case == "valid" { assert!(matches!(result.unwrap(), Outcome::File { byte_length: 4, .. })); assert_eq!(output, b"data"); }
+            else if case == "missing" { assert_eq!(result.unwrap(), Outcome::Missing); assert!(output.is_empty()); }
+            else { assert!(result.is_err(), "{case}"); }
+            server.join().unwrap();
+        }
+    }
+
 }
 
 #[cfg(test)]

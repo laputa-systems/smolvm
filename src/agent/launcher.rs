@@ -337,6 +337,8 @@ impl Drop for OverlayStaging {
 /// on manager/launcher functions.
 #[derive(Debug, Clone, Default)]
 pub struct LaunchFeatures {
+    /// Private execution authority for this launch, never part of a checkpoint.
+    pub execution_lease: Option<crate::execution_lease::LeaseSpec>,
     /// Explicitly restore a paused machine; never permit a silent cold boot.
     pub resume_paused: bool,
     /// Host SSH agent socket path for forwarding into the guest.
@@ -2220,8 +2222,19 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
             if krun.console_output_to_file(ctx, log_path) < 0 {
                 tracing::warn!("failed to set console output");
             }
+        } else if krun.console_output_to_null(ctx) < 0 {
+            tracing::warn!("failed to set console output");
         }
 
+        #[cfg(unix)]
+        let execution_guard = crate::execution_lease::current();
+        #[cfg(unix)]
+        if let Some(guard) = execution_guard {
+            let register = krun.set_execution_admission.ok_or_else(|| Error::config("execution lease", "libkrun lacks admission support"))?;
+            if register(ctx, Some(crate::execution_lease::monitor::Guard::admit), std::sync::Arc::as_ptr(guard).cast()) != 0 {
+                return Err(Error::config("execution lease", "native admission registration failed"));
+            }
+        }
         // Register a control socket (pause/resume/checkpoint/restore/balloon).
         // An explicit SMOLVM_CONTROL_SOCKET path wins; otherwise it defaults to
         // control.sock in the per-VM dir so runtime control (e.g. idle reclaim)
@@ -2232,12 +2245,18 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
             Ok(p) if !p.is_empty() => Some(PathBuf::from(p)),
             _ => vsock_socket.parent().map(|d| d.join("control.sock")),
         };
+        #[cfg(unix)]
+        if execution_guard.is_some() && (ctl_path.is_none() || krun.set_control_socket.is_none()) {
+            return Err(Error::config("execution lease", "native control socket is required"));
+        }
         if let Some(ref ctl) = ctl_path {
             let ctl_str = ctl.to_string_lossy().into_owned();
             match krun.set_control_socket {
                 Some(set_control_socket) => match CString::new(ctl_str.clone()) {
                     Ok(ctl_c) => {
                         let ret = set_control_socket(ctx, ctl_c.as_ptr());
+                        #[cfg(unix)]
+                        if ret < 0 && execution_guard.is_some() { return Err(Error::config("execution lease", "control socket registration failed")); }
                         if ret < 0 {
                             tracing::warn!("krun_set_control_socket failed: {ret}");
                         } else {
@@ -2989,6 +3008,8 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
 
         // Start VM (this replaces the process on success)
         boot_timing!("entering vm");
+        #[cfg(unix)]
+        if let Some(guard) = execution_guard { guard.ensure_active(); }
         let ret = krun_start_enter(ctx);
         let start_error_detail = krun.last_error_message();
 

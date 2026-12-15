@@ -207,6 +207,14 @@ impl ForkSourceLock {
 /// replace its inode.
 pub fn lock_fork_source(source: &str) -> Result<ForkSourceLock> {
     validate_vm_name(source, "fork source").map_err(|error| Error::config("fork source", error))?;
+    if crate::db::SmolvmDb::open()?.get_vm(source)?.is_some_and(|record| record.native_scratch.is_some()) {
+        return Err(Error::agent_conflict("fork source lock", "claimed native scratch requires matching producer identity"));
+    }
+    ForkSourceLock::acquire_at(&fork_source_lock_path(source))
+}
+
+pub(crate) fn lock_fork_source_for_claimed(source: &str) -> Result<ForkSourceLock> {
+    validate_vm_name(source, "fork source").map_err(|error| Error::config("fork source", error))?;
     ForkSourceLock::acquire_at(&fork_source_lock_path(source))
 }
 
@@ -3104,6 +3112,22 @@ pub fn trim_guest_disks(name: &str) {
 /// hinting can hand over. Best effort: an older agent or a kernel without
 /// compaction just leaves memory as it is.
 pub fn compact_guest_memory(name: &str) {
+    run_guest_memory_reclaim(name, "echo 1 > /proc/sys/vm/compact_memory");
+}
+
+/// Drop the guest's clean page cache, then join its scattered free pages into
+/// the large blocks free page hinting can hand over. The guest's disks were
+/// synced first, so the dropped pages are rereadable from the captured disks.
+/// Best effort: an older agent or a kernel without compaction just leaves
+/// memory as it is.
+pub fn reclaim_guest_memory(name: &str) {
+    run_guest_memory_reclaim(
+        name,
+        "echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory",
+    );
+}
+
+fn run_guest_memory_reclaim(name: &str, script: &str) {
     let socket = vm_data_dir(name).join("agent.sock");
     let Ok(mut client) = AgentClient::connect_with_retry(&socket) else {
         return;
@@ -3112,7 +3136,7 @@ pub fn compact_guest_memory(name: &str) {
         vec![
             "/bin/sh".to_string(),
             "-c".to_string(),
-            "echo 1 > /proc/sys/vm/compact_memory".to_string(),
+            script.to_string(),
         ],
         Vec::new(),
         None,

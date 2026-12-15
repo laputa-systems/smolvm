@@ -20,7 +20,7 @@ pub mod launcher_dynamic;
 pub mod live_ports;
 pub mod live_resize;
 mod manager;
-pub(crate) use manager::{ensure_vm_dir_at, ControlOperation};
+pub(crate) use manager::{ensure_vm_dir_at, ControlOperation, RecordLaunchAdmission};
 pub mod pod_net;
 pub mod rootfs_store;
 pub mod serial_bridge;
@@ -99,6 +99,7 @@ pub use crate::data::network::PortMapping;
 pub use crate::data::resources::VmResources;
 pub use crate::data::storage::HostMount;
 pub(crate) use client::IMAGE_PULL_TIMEOUT_SECS;
+pub(crate) use client::InteractiveSessionOutcome;
 pub use client::{
     file_transfer_max_total, interactive_input, pack_export_max_total, AgentClient, ExecEvent,
     FileWriteMeta, InputClosed, InteractiveInput, InteractiveInputReceiver, InteractiveInputSender,
