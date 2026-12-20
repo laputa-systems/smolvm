@@ -1643,7 +1643,7 @@ fn boot_prepared_fork(
                 mediated_egress: prep.clone_record.mediated_egress_required,
                 ..Default::default()
             },
-            &prep.startup_lock,
+            prep.startup_lock.clone(),
             None,
         )
         .map(|stop_after_workload| debug_assert!(!stop_after_workload))
@@ -1976,7 +1976,11 @@ fn start_vm_named_with_db(
     scratch_start: Option<NativeScratchStart>,
 ) -> smolvm::Result<()> {
     let _admission = db.admit_workload_mutation(Some(name), &[])?;
-    let startup_lock = smolvm::agent::fork::lock_fork_source(name)?;
+    let startup_lock = std::sync::Arc::new(if scratch_start.is_some() {
+        smolvm::agent::fork::lock_fork_source_for_claimed(name)?
+    } else {
+        smolvm::agent::fork::lock_fork_source(name)?
+    });
     let stop_after_workload = start_vm_named_locked(
         db,
         name,
@@ -1985,10 +1989,9 @@ fn start_vm_named_with_db(
         from_snapshot,
         fork,
         options,
-        &startup_lock,
+        startup_lock,
         scratch_start,
     )?;
-    drop(startup_lock);
     if stop_after_workload {
         println!(
             "Workload exited; stopping machine '{}' (stop_on_exit)",
@@ -1999,8 +2002,8 @@ fn start_vm_named_with_db(
     Ok(())
 }
 
-/// The caller retains its guard through any fork finalization. A bare workload
-/// requests stop separately so stop can acquire the same lock after release.
+/// A caller that finalizes a fork retains its own handle on the guard. A bare
+/// workload requests stop separately so stop can acquire the same lock after release.
 #[allow(clippy::too_many_arguments)]
 fn start_vm_named_locked(
     db: &SmolvmDb,
@@ -2010,7 +2013,7 @@ fn start_vm_named_locked(
     from_snapshot: bool,
     mut fork: ForkLaunch,
     options: StartOptions,
-    _startup_lock: &smolvm::agent::fork::ForkSourceLock,
+    startup_lock: std::sync::Arc<smolvm::agent::fork::ForkSourceLock>,
     mut scratch_start: Option<NativeScratchStart>,
 ) -> smolvm::Result<bool> {
     use smolvm::Error;
@@ -2594,6 +2597,8 @@ fn start_vm_named_locked(
         if let Some(producer) = scratch_producer.as_mut() {
             producer.downgrade_to_shared()?;
         }
+        // Image initialization and capture take this lock while the machine is supervised.
+        drop(startup_lock);
         manager.write_native_scratch_start_ready(name, &mut start.ready_result)?;
         manager.wait_native_scratch_supervisor()?;
         return Ok(false);
