@@ -5192,14 +5192,24 @@ pub(crate) fn open_append_log(path: &std::path::Path) -> std::io::Result<std::fs
         .open(path)
 }
 
+/// A machine whose diagnostics are disabled names `/dev/null`, which
+/// [`open_append_log`] refuses because it is not a regular file.
+#[cfg(unix)]
+fn open_boot_stderr(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    if path == std::path::Path::new("/dev/null") {
+        return std::fs::OpenOptions::new().write(true).open(path);
+    }
+    open_append_log(path)
+}
+
 /// Redirect stdin/stdout to `/dev/null` and stderr to a log file
-/// ([`open_append_log`]).
+/// ([`open_append_log`]) or, with diagnostics disabled, to `/dev/null`.
 ///
 /// This keeps background children detached from the user's terminal while
 /// preserving boot-time diagnostics for later inspection.
 #[cfg(unix)]
 pub fn detach_stdio_to_stderr_file(path: &std::path::Path) -> std::io::Result<()> {
-    let stderr_fd = open_append_log(path)?.into_raw_fd();
+    let stderr_fd = open_boot_stderr(path)?.into_raw_fd();
 
     unsafe {
         let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
@@ -5521,6 +5531,21 @@ mod tests {
             2_000_000
         ));
         assert!(!super::status_uids_are("Name:\tx\n", 2_000_000));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn boot_stderr_accepts_the_null_device_and_no_other_special_file() {
+        use std::io::Write;
+        super::open_boot_stderr(std::path::Path::new("/dev/null"))
+            .unwrap()
+            .write_all(b"discarded")
+            .unwrap();
+        assert!(super::open_boot_stderr(std::path::Path::new("/dev/zero")).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("boot.log");
+        std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+        assert!(super::open_boot_stderr(&link).is_err());
     }
 
     /// A pid file is never read through a link, and a pid named in a
