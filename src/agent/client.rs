@@ -1625,7 +1625,11 @@ impl AgentClient {
     /// interposes on, authorizing every frame it relays.
     pub fn connect_required(socket_path: &Path, session: [u8; 16]) -> Result<Self> {
         let stream = UdsStream::required_connect(socket_path, session)?;
-        let mut client = Self::over_stream(stream, 1000, 1000)?;
+        let mut client = Self::over_stream(
+            stream,
+            DEFAULT_READ_TIMEOUT_SECS * 1000,
+            DEFAULT_WRITE_TIMEOUT_SECS * 1000,
+        )?;
         client.ping()?;
         Ok(client)
     }
@@ -7199,6 +7203,62 @@ mod interactive_input_tests {
         drop(input);
         authority.join().unwrap();
         guest.finish();
+    }
+
+    #[test]
+    fn a_guarded_upload_waits_the_default_window_for_a_slow_agent() {
+        let directory = tempfile::tempdir().unwrap();
+        let control_path = directory.path().join("control.sock");
+        let control = std::os::unix::net::UnixListener::bind(&control_path).unwrap();
+        let agent = std::os::unix::net::UnixListener::bind(directory.path().join("agent.sock")).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let authority_stop = stop.clone();
+        let authority = std::thread::spawn(move || {
+            for stream in control.incoming() {
+                if authority_stop.load(Ordering::Acquire) {
+                    return;
+                }
+                let mut stream = stream.unwrap();
+                let mut request = [0; 45];
+                stream.read_exact(&mut request).unwrap();
+                writeln!(stream, "OK LEASE {}", u64::MAX).unwrap();
+            }
+        });
+        let guest = std::thread::spawn(move || {
+            let (mut stream, _) = agent.accept().unwrap();
+            let mut delayed = 0;
+            loop {
+                let mut header = [0u8; 4];
+                if stream.read_exact(&mut header).is_err() {
+                    return delayed;
+                }
+                let mut payload = vec![0u8; u32::from_be_bytes(header) as usize];
+                stream.read_exact(&mut payload).unwrap();
+                let envelope: Envelope<AgentRequest> = serde_json::from_slice(&payload).unwrap();
+                let response = match envelope.body {
+                    AgentRequest::Ping => AgentResponse::Pong {
+                        version: PROTOCOL_VERSION,
+                        capabilities: Vec::new(),
+                    },
+                    _ => {
+                        std::thread::sleep(Duration::from_millis(1500));
+                        delayed += 1;
+                        AgentResponse::Ok { data: None }
+                    }
+                };
+                stream.write_all(&encode_message(&response).unwrap()).unwrap();
+            }
+        });
+        let mut client =
+            AgentClient::connect_required(&directory.path().join("agent.sock"), [1; 16]).unwrap();
+        client
+            .write_file_from_reader("/workspace/source.tar", &b"source"[..], 6, Some(0o644))
+            .unwrap();
+        drop(client);
+        assert!(guest.join().unwrap() >= 1);
+        stop.store(true, Ordering::Release);
+        drop(std::os::unix::net::UnixStream::connect(&control_path).unwrap());
+        authority.join().unwrap();
     }
 
     fn runtime() -> tokio::runtime::Runtime {
