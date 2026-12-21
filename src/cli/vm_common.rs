@@ -5837,6 +5837,7 @@ mod held_process_tests {
             false,
             ForkLaunch::default(),
             StartOptions::default(),
+            None,
         )
         .unwrap_err()
         .to_string();
