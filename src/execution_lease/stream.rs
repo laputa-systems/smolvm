@@ -84,6 +84,7 @@ impl Write for &AgentStream {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+    use std::time::Instant;
 
     #[test]
     fn cloned_stream_rechecks_authority_before_guest_bytes_are_written() {
@@ -125,6 +126,53 @@ mod tests {
         let error = AgentStream::required_connect(&directory.path().join("agent.sock"), [1; 16]).unwrap_err();
         assert!(matches!(error.get_ref().and_then(|source| source.downcast_ref::<LeaseError>()), Some(LeaseError::Denied)));
         assert_eq!(agent.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn slow_admission_answer_within_the_granted_lease_is_accepted() {
+        let directory = tempfile::tempdir().unwrap();
+        let control = UnixListener::bind(directory.path().join("control.sock")).unwrap();
+        let agent = UnixListener::bind(directory.path().join("agent.sock")).unwrap();
+        let server = std::thread::spawn(move || {
+            for delay in [Duration::ZERO, Duration::from_millis(1500)] {
+                let (mut stream, _) = control.accept().unwrap();
+                let mut request = [0; 45];
+                stream.read_exact(&mut request).unwrap();
+                std::thread::sleep(delay);
+                writeln!(stream, "OK LEASE {}", clock::now_ns().unwrap() + 10_000_000_000).unwrap();
+            }
+        });
+        let mut stream = AgentStream::required_connect(&directory.path().join("agent.sock"), [1; 16]).unwrap();
+        let (mut peer, _) = agent.accept().unwrap();
+        stream.write_all(b"x").unwrap();
+        let mut byte = [0];
+        peer.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"x");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn guarded_read_ends_when_native_authority_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let control = UnixListener::bind(directory.path().join("control.sock")).unwrap();
+        let agent = UnixListener::bind(directory.path().join("agent.sock")).unwrap();
+        let server = std::thread::spawn(move || {
+            for first in [true, false] {
+                let (mut stream, _) = control.accept().unwrap();
+                let mut request = [0; 45];
+                stream.read_exact(&mut request).unwrap();
+                let deadline = if first { clock::now_ns().unwrap() + 300_000_000 } else { 0 };
+                writeln!(stream, "OK LEASE {deadline}").unwrap();
+            }
+        });
+        let mut stream = AgentStream::required_connect(&directory.path().join("agent.sock"), [1; 16]).unwrap();
+        let (_peer, _) = agent.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let started = Instant::now();
+        let error = stream.read(&mut [0]).unwrap_err();
+        assert!(matches!(error.get_ref().and_then(|source| source.downcast_ref::<LeaseError>()), Some(LeaseError::Denied)));
+        assert!(started.elapsed() < Duration::from_secs(10));
         server.join().unwrap();
     }
 }
